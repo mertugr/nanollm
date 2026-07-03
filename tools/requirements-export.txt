@@ -1,0 +1,7 @@
+# Optional dependencies for tools/export_checkpoint.py
+torch>=2.0
+numpy>=1.24
+# For --hf mode only:
+# transformers>=4.40
+# safetensors>=0.4
+# sentencepiece>=0.1.99

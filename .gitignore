@@ -2,8 +2,12 @@
 /build-*/
 /cmake-build-*/
 /.cache/
+/models/
 compile_commands.json
 *.o
 *.a
 *.dSYM/
 .DS_Store
+*.nanollm
+*.nllmtok
+*.bin
