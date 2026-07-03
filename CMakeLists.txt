@@ -11,6 +11,9 @@ option(NANOLLM_BUILD_TESTS "Build nanollm unit tests" ON)
 add_library(nanollm
     src/tensor.cpp
     src/ops.cpp
+    src/kv_cache.cpp
+    src/weights.cpp
+    src/model.cpp
 )
 add_library(nanollm::nanollm ALIAS nanollm)
 
@@ -40,6 +43,8 @@ if(NANOLLM_BUILD_TESTS)
         tests/test_main.cpp
         tests/test_tensor.cpp
         tests/test_ops.cpp
+        tests/test_kv_cache.cpp
+        tests/test_model.cpp
     )
     target_link_libraries(nanollm_tests PRIVATE nanollm)
     target_include_directories(nanollm_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
