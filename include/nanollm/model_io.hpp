@@ -1,0 +1,21 @@
+#pragma once
+
+#include "nanollm/types.hpp"
+#include "nanollm/weights.hpp"
+
+#include <string>
+
+namespace nanollm {
+
+inline constexpr char kModelMagic[4] = {'N', 'L', 'L', 'M'};
+inline constexpr std::uint32_t kModelFormatVersion = 1;
+
+struct ModelFile {
+    ModelConfig config;
+    ModelWeights weights;
+};
+
+void save_model(const std::string& path, const ModelConfig& config, const ModelWeights& weights);
+ModelFile load_model(const std::string& path);
+
+}  // namespace nanollm

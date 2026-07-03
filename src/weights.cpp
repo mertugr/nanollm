@@ -44,6 +44,11 @@ void validate_model_config(const ModelConfig& config) {
     if (!(config.rope_theta > 0.0f) || !(config.norm_eps > 0.0f)) {
         throw ValueError("rope_theta and norm_eps must be positive");
     }
+    if (config.bos_token_id < 0 || config.bos_token_id >= config.vocab_size ||
+        config.eos_token_id < 0 || config.eos_token_id >= config.vocab_size ||
+        config.unk_token_id < 0 || config.unk_token_id >= config.vocab_size) {
+        throw ValueError("special token ids must be within [0, vocab_size)");
+    }
 }
 
 void TransformerLayerWeights::validate(const ModelConfig& config) const {

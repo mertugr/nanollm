@@ -1,0 +1,41 @@
+#pragma once
+
+#include "nanollm/model.hpp"
+#include "nanollm/sampler.hpp"
+#include "nanollm/tokenizer.hpp"
+
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace nanollm {
+
+struct GenerateConfig {
+    index_t max_new_tokens = 32;
+    bool add_bos = true;
+    bool stop_on_eos = true;
+    SamplerConfig sampler;
+};
+
+struct GenerateResult {
+    std::vector<index_t> token_ids;
+    std::string text;
+    index_t prompt_tokens = 0;
+    index_t generated_tokens = 0;
+};
+
+// Autoregressive generation from a text prompt.
+GenerateResult generate_text(LlamaModel& model,
+                             const Tokenizer& tokenizer,
+                             const std::string& prompt,
+                             const GenerateConfig& config = {},
+                             const std::function<void(index_t token, const std::string& piece)>& on_token = {});
+
+// Prefill prompt tokens then sample up to max_new_tokens.
+GenerateResult generate_tokens(LlamaModel& model,
+                               const std::vector<index_t>& prompt_tokens,
+                               index_t eos_token_id,
+                               const GenerateConfig& config = {},
+                               const std::function<void(index_t token)>& on_token = {});
+
+}  // namespace nanollm

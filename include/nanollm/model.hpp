@@ -6,6 +6,7 @@
 #include "nanollm/weights.hpp"
 
 #include <cstdint>
+#include <string>
 
 namespace nanollm {
 
@@ -62,6 +63,7 @@ public:
     LlamaModel(ModelConfig config, ModelWeights weights);
 
     static LlamaModel with_synthetic_weights(ModelConfig config, std::uint32_t seed = 0xC0FFEE);
+    static LlamaModel load(const std::string& path);
 
     const ModelConfig& config() const { return config_; }
     const ModelWeights& weights() const { return weights_; }
