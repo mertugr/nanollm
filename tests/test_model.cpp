@@ -1,0 +1,252 @@
+#include "nanollm/model.hpp"
+#include "nanollm/ops.hpp"
+#include "test_harness.hpp"
+
+#include <cmath>
+#include <vector>
+
+using namespace nanollm;
+
+namespace {
+
+ModelConfig tiny_config(index_t n_layers = 1) {
+    ModelConfig c;
+    c.dim = 8;
+    c.n_layers = n_layers;
+    c.n_heads = 4;
+    c.n_kv_heads = 2;
+    c.vocab_size = 12;
+    c.ffn_dim = 16;
+    c.context_len = 8;
+    c.rope_theta = 10000.0f;
+    c.norm_eps = 1e-5f;
+    return c;
+}
+
+Tensor matvec_ref(const Tensor& x, const Tensor& w) {
+    return matmul_naive(x.view({1, x.numel()}), w).view({w.size(1)});
+}
+
+void rope_ref(std::vector<f32>& vec, index_t head_dim, index_t pos, f32 theta) {
+    for (index_t i = 0; i < head_dim; i += 2) {
+        const f32 freq = 1.0f / std::pow(theta, static_cast<f32>(i) / static_cast<f32>(head_dim));
+        const f32 angle = static_cast<f32>(pos) * freq;
+        const f32 c = std::cos(angle);
+        const f32 s = std::sin(angle);
+        const f32 x0 = vec[static_cast<std::size_t>(i)];
+        const f32 x1 = vec[static_cast<std::size_t>(i + 1)];
+        vec[static_cast<std::size_t>(i)] = x0 * c - x1 * s;
+        vec[static_cast<std::size_t>(i + 1)] = x0 * s + x1 * c;
+    }
+}
+
+Tensor rmsnorm_ref(const Tensor& x, const Tensor& w, f32 eps) {
+    return rmsnorm(x, w, eps);
+}
+
+Tensor attention_ref(const Tensor& x,
+                     const TransformerLayerWeights& weights,
+                     const ModelConfig& config,
+                     index_t pos,
+                     const std::vector<std::vector<f32>>& k_hist,
+                     const std::vector<std::vector<f32>>& v_hist) {
+    const index_t dim = config.dim;
+    const index_t head_dim = config.head_dim();
+    const index_t n_heads = config.n_heads;
+    const index_t n_kv = config.n_kv_heads;
+    const index_t groups = config.kv_head_groups();
+    const f32 scale = 1.0f / std::sqrt(static_cast<f32>(head_dim));
+
+    Tensor xn = rmsnorm_ref(x, weights.attn_norm, config.norm_eps);
+    Tensor q = matvec_ref(xn, weights.wq);
+    Tensor k = matvec_ref(xn, weights.wk);
+    Tensor v = matvec_ref(xn, weights.wv);
+
+    auto qv = q.to_vector();
+    auto kv = k.to_vector();
+    auto vv = v.to_vector();
+    for (index_t h = 0; h < n_heads; ++h) {
+        std::vector<f32> head(qv.begin() + h * head_dim, qv.begin() + (h + 1) * head_dim);
+        rope_ref(head, head_dim, pos, config.rope_theta);
+        for (index_t d = 0; d < head_dim; ++d) {
+            qv[static_cast<std::size_t>(h * head_dim + d)] = head[static_cast<std::size_t>(d)];
+        }
+    }
+    for (index_t h = 0; h < n_kv; ++h) {
+        std::vector<f32> head(kv.begin() + h * head_dim, kv.begin() + (h + 1) * head_dim);
+        rope_ref(head, head_dim, pos, config.rope_theta);
+        for (index_t d = 0; d < head_dim; ++d) {
+            kv[static_cast<std::size_t>(h * head_dim + d)] = head[static_cast<std::size_t>(d)];
+        }
+    }
+
+    std::vector<std::vector<f32>> ks = k_hist;
+    std::vector<std::vector<f32>> vs = v_hist;
+    ks.push_back(kv);
+    vs.push_back(vv);
+    const index_t tlen = static_cast<index_t>(ks.size());
+
+    std::vector<f32> attn(static_cast<std::size_t>(n_heads * head_dim), 0.0f);
+    for (index_t h = 0; h < n_heads; ++h) {
+        const index_t kv_h = h / groups;
+        std::vector<f32> scores(static_cast<std::size_t>(tlen));
+        f32 max_s = -1e30f;
+        for (index_t t = 0; t < tlen; ++t) {
+            f32 dot = 0.0f;
+            for (index_t d = 0; d < head_dim; ++d) {
+                dot += qv[static_cast<std::size_t>(h * head_dim + d)] *
+                       ks[static_cast<std::size_t>(t)][static_cast<std::size_t>(kv_h * head_dim + d)];
+            }
+            scores[static_cast<std::size_t>(t)] = dot * scale;
+            max_s = std::max(max_s, scores[static_cast<std::size_t>(t)]);
+        }
+        f32 sum = 0.0f;
+        for (index_t t = 0; t < tlen; ++t) {
+            scores[static_cast<std::size_t>(t)] = std::exp(scores[static_cast<std::size_t>(t)] - max_s);
+            sum += scores[static_cast<std::size_t>(t)];
+        }
+        for (index_t t = 0; t < tlen; ++t) {
+            const f32 p = scores[static_cast<std::size_t>(t)] / sum;
+            for (index_t d = 0; d < head_dim; ++d) {
+                attn[static_cast<std::size_t>(h * head_dim + d)] +=
+                    p * vs[static_cast<std::size_t>(t)][static_cast<std::size_t>(kv_h * head_dim + d)];
+            }
+        }
+    }
+
+    Tensor attn_t = Tensor::from_vector({dim}, attn);
+    Tensor proj = matvec_ref(attn_t, weights.wo);
+    return add(x, proj);
+}
+
+Tensor ffn_ref(const Tensor& x, const TransformerLayerWeights& weights, const ModelConfig& config) {
+    Tensor xn = rmsnorm_ref(x, weights.ffn_norm, config.norm_eps);
+    Tensor gate = silu(matvec_ref(xn, weights.w_gate));
+    Tensor up = matvec_ref(xn, weights.w_up);
+    Tensor hidden = mul(gate, up);
+    Tensor down = matvec_ref(hidden, weights.w_down);
+    return add(x, down);
+}
+
+}  // namespace
+
+NANOLLM_TEST(model_synthetic_weights_validate) {
+    const ModelConfig cfg = tiny_config(2);
+    ModelWeights w = make_synthetic_weights(cfg, 123);
+    w.validate(cfg);
+    EXPECT_TRUE(static_cast<index_t>(w.layers.size()) == 2);
+    EXPECT_THROW(validate_model_config(ModelConfig{}));
+}
+
+NANOLLM_TEST(model_swiglu_matches_reference) {
+    const ModelConfig cfg = tiny_config(1);
+    auto weights = make_synthetic_weights(cfg, 7);
+    auto scratch = ForwardScratch::make(cfg);
+    Tensor x = Tensor::empty({cfg.dim});
+    fill_synthetic(x, 99, 0.5f);
+
+    Tensor out;
+    swiglu_ffn(x, weights.layers[0], cfg, scratch, out);
+    Tensor ref = ffn_ref(x, weights.layers[0], cfg);
+    EXPECT_NEAR(max_abs_diff(out, ref), 0.0f, 1e-5f);
+}
+
+NANOLLM_TEST(model_single_layer_attention_matches_reference) {
+    const ModelConfig cfg = tiny_config(1);
+    auto model = LlamaModel::with_synthetic_weights(cfg, 42);
+    const auto& layer = model.weights().layers[0];
+    auto scratch = ForwardScratch::make(cfg);
+
+    Tensor x0 = Tensor::empty({cfg.dim});
+    Tensor x1 = Tensor::empty({cfg.dim});
+    fill_synthetic(x0, 1, 0.3f);
+    fill_synthetic(x1, 2, 0.3f);
+
+    std::vector<std::vector<f32>> k_hist;
+    std::vector<std::vector<f32>> v_hist;
+
+    Tensor out0;
+    attention_decode(x0, layer, cfg, 0, 0, model.cache(), scratch, out0);
+    Tensor ref0 = attention_ref(x0, layer, cfg, 0, k_hist, v_hist);
+    EXPECT_NEAR(max_abs_diff(out0, ref0), 0.0f, 1e-5f);
+
+    // Rebuild history from cache written values.
+    auto k0 = model.cache().k_upto(0, 0).to_vector();
+    auto v0 = model.cache().v_upto(0, 0).to_vector();
+    k_hist.push_back(std::vector<f32>(k0.begin(), k0.end()));
+    v_hist.push_back(std::vector<f32>(v0.begin(), v0.end()));
+    model.cache().commit(0);
+
+    Tensor out1;
+    attention_decode(x1, layer, cfg, 0, 1, model.cache(), scratch, out1);
+    Tensor ref1 = attention_ref(x1, layer, cfg, 1, k_hist, v_hist);
+    EXPECT_NEAR(max_abs_diff(out1, ref1), 0.0f, 2e-5f);
+    model.cache().commit(1);
+    EXPECT_TRUE(model.cache().seq_len() == 2);
+}
+
+NANOLLM_TEST(model_block_and_token_decode_smoke) {
+    const ModelConfig cfg = tiny_config(2);
+    auto model = LlamaModel::with_synthetic_weights(cfg, 11);
+
+    Tensor x = Tensor::empty({cfg.dim});
+    fill_synthetic(x, 5, 0.2f);
+    Tensor layer_out = model.forward_layer(0, x, 0);
+    EXPECT_TRUE(layer_out.shape() == Shape({cfg.dim}));
+    EXPECT_TRUE(std::isfinite(layer_out[0]));
+    // Second layer at same pos before commit.
+    Tensor layer_out2 = model.forward_layer(1, layer_out, 0);
+    EXPECT_TRUE(std::isfinite(layer_out2[0]));
+    model.cache().commit(0);
+
+    model.reset_cache();
+    Tensor logits0 = model.forward_token(3, 0);
+    EXPECT_TRUE(logits0.shape() == Shape({cfg.vocab_size}));
+    EXPECT_TRUE(model.cache().seq_len() == 1);
+    Tensor logits1 = model.forward_token(7, 1);
+    EXPECT_TRUE(logits1.shape() == Shape({cfg.vocab_size}));
+    EXPECT_TRUE(model.cache().seq_len() == 2);
+    EXPECT_TRUE(max_abs_diff(logits0, logits1) > 0.0f);
+
+    EXPECT_THROW(model.forward_token(0, 1));  // pos must equal seq_len (2)
+    EXPECT_THROW(model.forward_token(99, 2));
+}
+
+NANOLLM_TEST(model_gqa_multi_step_determinism) {
+    const ModelConfig cfg = tiny_config(1);
+    auto model = LlamaModel::with_synthetic_weights(cfg, 1234);
+    std::vector<Tensor> logits;
+    for (index_t pos = 0; pos < 4; ++pos) {
+        logits.push_back(model.forward_token(pos % cfg.vocab_size, pos));
+    }
+
+    auto model2 = LlamaModel::with_synthetic_weights(cfg, 1234);
+    for (index_t pos = 0; pos < 4; ++pos) {
+        Tensor y = model2.forward_token(pos % cfg.vocab_size, pos);
+        EXPECT_NEAR(max_abs_diff(y, logits[static_cast<std::size_t>(pos)]), 0.0f, 0.0f);
+    }
+
+    // Cached decode at pos=3 must depend on prior tokens.
+    auto model3 = LlamaModel::with_synthetic_weights(cfg, 1234);
+    model3.forward_token(0, 0);
+    model3.forward_token(1, 1);
+    model3.forward_token(2, 2);
+    Tensor alt = model3.forward_token(5, 3);
+    EXPECT_TRUE(max_abs_diff(alt, logits[3]) > 0.0f);
+}
+
+NANOLLM_TEST(model_full_block_matches_attention_plus_ffn_reference) {
+    const ModelConfig cfg = tiny_config(1);
+    auto model = LlamaModel::with_synthetic_weights(cfg, 77);
+    const auto& layer = model.weights().layers[0];
+
+    Tensor x = Tensor::empty({cfg.dim});
+    fill_synthetic(x, 8, 0.4f);
+
+    Tensor out = model.forward_layer(0, x, 0);
+
+    std::vector<std::vector<f32>> kh, vh;
+    Tensor attn = attention_ref(x, layer, cfg, 0, kh, vh);
+    Tensor ref = ffn_ref(attn, layer, cfg);
+    EXPECT_NEAR(max_abs_diff(out, ref), 0.0f, 2e-5f);
+}

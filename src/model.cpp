@@ -1,0 +1,261 @@
+#include "nanollm/model.hpp"
+
+#include "nanollm/ops.hpp"
+
+#include <cmath>
+#include <cstring>
+#include <string>
+#include <utility>
+
+namespace nanollm {
+namespace {
+
+void require_vec_dim(const Tensor& x, index_t dim, const char* name) {
+    if (!((x.ndim() == 1 && x.size(0) == dim) ||
+          (x.ndim() == 2 && x.size(0) == 1 && x.size(1) == dim))) {
+        throw ShapeError(std::string(name) + " must have shape [" + std::to_string(dim) + "] or [1, " +
+                         std::to_string(dim) + "], got " + x.shape().to_string());
+    }
+}
+
+Tensor contiguous_vec(const Tensor& x, index_t dim) {
+    require_vec_dim(x, dim, "activation");
+    if (x.ndim() == 2) {
+        Tensor flat = x.view({dim});
+        return flat.is_contiguous() ? flat : flat.contiguous();
+    }
+    return x.is_contiguous() ? x : x.contiguous();
+}
+
+void linear(const Tensor& x_vec, const Tensor& weight, Tensor& out_vec) {
+    if (out_vec.ndim() != 1 || out_vec.size(0) != weight.size(1)) {
+        throw ShapeError("linear output must have shape [" + std::to_string(weight.size(1)) + "]");
+    }
+    if (!out_vec.is_contiguous()) {
+        throw ValueError("linear output must be contiguous");
+    }
+    const Tensor x_row = contiguous_vec(x_vec, weight.size(0)).view({1, weight.size(0)});
+    Tensor out_row = out_vec.view({1, out_vec.size(0)});
+    matmul(x_row, weight, out_row);
+}
+
+f32 dot_stride(const f32* a, const f32* b, index_t n) {
+    f32 sum = 0.0f;
+    index_t i = 0;
+    for (; i + 3 < n; i += 4) {
+        sum += a[i] * b[i] + a[i + 1] * b[i + 1] + a[i + 2] * b[i + 2] + a[i + 3] * b[i + 3];
+    }
+    for (; i < n; ++i) {
+        sum += a[i] * b[i];
+    }
+    return sum;
+}
+
+}  // namespace
+
+ForwardScratch ForwardScratch::make(const ModelConfig& config) {
+    validate_model_config(config);
+    const index_t head_dim = config.head_dim();
+    const index_t q_dim = config.n_heads * head_dim;
+    const index_t kv_dim = config.n_kv_heads * head_dim;
+    ForwardScratch s;
+    s.x = Tensor::empty({config.dim});
+    s.x_norm = Tensor::empty({config.dim});
+    s.q = Tensor::empty({q_dim});
+    s.k = Tensor::empty({kv_dim});
+    s.v = Tensor::empty({kv_dim});
+    s.scores = Tensor::empty({config.context_len});
+    s.attn_heads = Tensor::empty({q_dim});
+    s.attn_vec = Tensor::empty({config.dim});
+    s.attn_out = Tensor::empty({config.dim});
+    s.gate = Tensor::empty({config.ffn_dim});
+    s.up = Tensor::empty({config.ffn_dim});
+    s.hidden = Tensor::empty({config.ffn_dim});
+    s.ffn_out = Tensor::empty({config.dim});
+    s.logits = Tensor::empty({config.vocab_size});
+    return s;
+}
+
+void attention_decode(const Tensor& x,
+                      const TransformerLayerWeights& weights,
+                      const ModelConfig& config,
+                      index_t layer,
+                      index_t pos,
+                      KVCache& cache,
+                      ForwardScratch& scratch,
+                      Tensor& out) {
+    validate_model_config(config);
+    weights.validate(config);
+    const index_t dim = config.dim;
+    const index_t head_dim = config.head_dim();
+    const index_t n_heads = config.n_heads;
+    const index_t n_kv_heads = config.n_kv_heads;
+    const index_t groups = config.kv_head_groups();
+    const f32 scale = 1.0f / std::sqrt(static_cast<f32>(head_dim));
+
+    if (pos < 0 || pos >= config.context_len) {
+        throw IndexError("attention position out of range");
+    }
+    if (cache.seq_len() != pos) {
+        throw ValueError("attention_decode requires pos == cache.seq_len()");
+    }
+    if (out.shape() != Shape{dim} || !out.is_contiguous()) {
+        out = Tensor::empty({dim});
+    }
+
+    const Tensor x_in = contiguous_vec(x, dim);
+    rmsnorm(x_in, weights.attn_norm, scratch.x_norm, config.norm_eps);
+    linear(scratch.x_norm, weights.wq, scratch.q);
+    linear(scratch.x_norm, weights.wk, scratch.k);
+    linear(scratch.x_norm, weights.wv, scratch.v);
+
+    Tensor q_heads = scratch.q.view({n_heads, head_dim});
+    Tensor k_heads = scratch.k.view({n_kv_heads, head_dim});
+    Tensor v_heads = scratch.v.view({n_kv_heads, head_dim});
+    rope_inplace(q_heads, pos, config.rope_theta);
+    rope_inplace(k_heads, pos, config.rope_theta);
+    cache.write(layer, pos, k_heads, v_heads);
+
+    const Tensor k_all = cache.k_upto(layer, pos);
+    const Tensor v_all = cache.v_upto(layer, pos);
+    const index_t tlen = pos + 1;
+    const f32* k_base = k_all.data();
+    const f32* v_base = v_all.data();
+    const index_t kv_stride = n_kv_heads * head_dim;
+
+    Tensor score_view = scratch.scores.slice(0, 0, tlen);
+    f32* scores = score_view.data();
+    for (index_t h = 0; h < n_heads; ++h) {
+        const index_t kv_h = h / groups;
+        const f32* q_h = scratch.q.data() + h * head_dim;
+        for (index_t t = 0; t < tlen; ++t) {
+            const f32* k_t = k_base + t * kv_stride + kv_h * head_dim;
+            scores[t] = dot_stride(q_h, k_t, head_dim) * scale;
+        }
+        softmax_inplace(score_view);
+
+        f32* out_h = scratch.attn_heads.data() + h * head_dim;
+        std::memset(out_h, 0, static_cast<std::size_t>(head_dim) * sizeof(f32));
+        for (index_t t = 0; t < tlen; ++t) {
+            const f32 p = scores[t];
+            const f32* v_t = v_base + t * kv_stride + kv_h * head_dim;
+            index_t d = 0;
+            for (; d + 3 < head_dim; d += 4) {
+                out_h[d] += p * v_t[d];
+                out_h[d + 1] += p * v_t[d + 1];
+                out_h[d + 2] += p * v_t[d + 2];
+                out_h[d + 3] += p * v_t[d + 3];
+            }
+            for (; d < head_dim; ++d) {
+                out_h[d] += p * v_t[d];
+            }
+        }
+    }
+
+    linear(scratch.attn_heads, weights.wo, scratch.attn_vec);
+    add(x_in, scratch.attn_vec, out);
+}
+
+void swiglu_ffn(const Tensor& x,
+                const TransformerLayerWeights& weights,
+                const ModelConfig& config,
+                ForwardScratch& scratch,
+                Tensor& out) {
+    validate_model_config(config);
+    weights.validate(config);
+    const index_t dim = config.dim;
+    if (out.shape() != Shape{dim} || !out.is_contiguous()) {
+        out = Tensor::empty({dim});
+    }
+
+    const Tensor x_in = contiguous_vec(x, dim);
+    rmsnorm(x_in, weights.ffn_norm, scratch.x_norm, config.norm_eps);
+    linear(scratch.x_norm, weights.w_gate, scratch.gate);
+    linear(scratch.x_norm, weights.w_up, scratch.up);
+    silu(scratch.gate, scratch.hidden);
+    mul(scratch.hidden, scratch.up, scratch.hidden);
+    linear(scratch.hidden, weights.w_down, scratch.ffn_out);
+    add(x_in, scratch.ffn_out, out);
+}
+
+void transformer_block_forward(const Tensor& x,
+                               const TransformerLayerWeights& weights,
+                               const ModelConfig& config,
+                               index_t layer,
+                               index_t pos,
+                               KVCache& cache,
+                               ForwardScratch& scratch,
+                               Tensor& out) {
+    const index_t dim = config.dim;
+    if (out.shape() != Shape{dim} || !out.is_contiguous()) {
+        out = Tensor::empty({dim});
+    }
+    scratch.x.copy_from(contiguous_vec(x, dim));
+    attention_decode(scratch.x, weights, config, layer, pos, cache, scratch, scratch.attn_out);
+    swiglu_ffn(scratch.attn_out, weights, config, scratch, out);
+}
+
+LlamaModel::LlamaModel(ModelConfig config, ModelWeights weights)
+    : config_(config),
+      weights_(std::move(weights)),
+      cache_(config_, config_.context_len),
+      scratch_(ForwardScratch::make(config_)) {
+    weights_.validate(config_);
+}
+
+LlamaModel LlamaModel::with_synthetic_weights(ModelConfig config, std::uint32_t seed) {
+    auto weights = make_synthetic_weights(config, seed);
+    return LlamaModel(std::move(config), std::move(weights));
+}
+
+void LlamaModel::reset_cache() { cache_.reset(); }
+
+void LlamaModel::ensure_cache_ready(index_t pos) {
+    if (pos != cache_.seq_len()) {
+        throw ValueError("forward requires pos == cache.seq_len() (got pos=" + std::to_string(pos) +
+                         ", seq_len=" + std::to_string(cache_.seq_len()) + ")");
+    }
+    if (pos >= config_.context_len) {
+        throw ValueError("position exceeds context_len");
+    }
+}
+
+Tensor LlamaModel::forward_layer(index_t layer, const Tensor& x, index_t pos) {
+    if (layer < 0 || layer >= config_.n_layers) {
+        throw IndexError("forward_layer index out of range");
+    }
+    ensure_cache_ready(pos);
+    Tensor out = Tensor::empty({config_.dim});
+    transformer_block_forward(x, weights_.layers[static_cast<std::size_t>(layer)], config_, layer,
+                              pos, cache_, scratch_, out);
+    return out;
+}
+
+Tensor LlamaModel::forward_token(index_t token_id, index_t pos) {
+    ensure_cache_ready(pos);
+    if (token_id < 0 || token_id >= config_.vocab_size) {
+        throw IndexError("token id out of range");
+    }
+
+    const Tensor embedded = embedding_lookup(weights_.tok_embeddings, {token_id});
+    scratch_.x.copy_from(embedded.view({config_.dim}));
+
+    for (index_t layer = 0; layer < config_.n_layers; ++layer) {
+        transformer_block_forward(scratch_.x,
+                                  weights_.layers[static_cast<std::size_t>(layer)],
+                                  config_,
+                                  layer,
+                                  pos,
+                                  cache_,
+                                  scratch_,
+                                  scratch_.ffn_out);
+        scratch_.x.copy_from(scratch_.ffn_out);
+    }
+
+    rmsnorm(scratch_.x, weights_.final_norm, scratch_.x_norm, config_.norm_eps);
+    linear(scratch_.x_norm, weights_.lm_head, scratch_.logits);
+    cache_.commit(pos);
+    return scratch_.logits.clone();
+}
+
+}  // namespace nanollm
