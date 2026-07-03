@@ -36,6 +36,11 @@ public:
     using NanoLLMError::NanoLLMError;
 };
 
+class IoError : public NanoLLMError {
+public:
+    using NanoLLMError::NanoLLMError;
+};
+
 struct Shape {
     std::array<index_t, kMaxTensorDims> data{};
     std::size_t ndim = 0;
@@ -164,6 +169,10 @@ struct ModelConfig {
     index_t context_len = 0;
     f32 rope_theta = 10000.0f;
     f32 norm_eps = 1e-5f;
+    index_t bos_token_id = 1;
+    index_t eos_token_id = 2;
+    index_t unk_token_id = 0;
+    bool tie_embeddings = false;
 
     index_t head_dim() const {
         if (n_heads <= 0) {

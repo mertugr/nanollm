@@ -1,5 +1,6 @@
 #include "nanollm/model.hpp"
 
+#include "nanollm/model_io.hpp"
 #include "nanollm/ops.hpp"
 
 #include <cmath>
@@ -206,6 +207,11 @@ LlamaModel::LlamaModel(ModelConfig config, ModelWeights weights)
 LlamaModel LlamaModel::with_synthetic_weights(ModelConfig config, std::uint32_t seed) {
     auto weights = make_synthetic_weights(config, seed);
     return LlamaModel(std::move(config), std::move(weights));
+}
+
+LlamaModel LlamaModel::load(const std::string& path) {
+    auto file = load_model(path);
+    return LlamaModel(std::move(file.config), std::move(file.weights));
 }
 
 void LlamaModel::reset_cache() { cache_.reset(); }

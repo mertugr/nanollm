@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(nanollm VERSION 0.1.0 LANGUAGES CXX)
+project(nanollm VERSION 0.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -7,6 +7,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(NANOLLM_BUILD_TESTS "Build nanollm unit tests" ON)
+option(NANOLLM_BUILD_CLI "Build nanollm CLI binary" ON)
 
 add_library(nanollm
     src/tensor.cpp
@@ -14,6 +15,10 @@ add_library(nanollm
     src/kv_cache.cpp
     src/weights.cpp
     src/model.cpp
+    src/model_io.cpp
+    src/tokenizer.cpp
+    src/sampler.cpp
+    src/generate.cpp
 )
 add_library(nanollm::nanollm ALIAS nanollm)
 
@@ -37,6 +42,15 @@ else()
     target_compile_options(nanollm PRIVATE $<$<CONFIG:Release>:-O3>)
 endif()
 
+if(NANOLLM_BUILD_CLI)
+    add_executable(nanollm_cli src/main.cpp)
+    target_link_libraries(nanollm_cli PRIVATE nanollm)
+    set_target_properties(nanollm_cli PROPERTIES OUTPUT_NAME nanollm)
+    if(NOT MSVC)
+        target_compile_options(nanollm_cli PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+endif()
+
 if(NANOLLM_BUILD_TESTS)
     enable_testing()
     add_executable(nanollm_tests
@@ -45,6 +59,9 @@ if(NANOLLM_BUILD_TESTS)
         tests/test_ops.cpp
         tests/test_kv_cache.cpp
         tests/test_model.cpp
+        tests/test_tokenizer.cpp
+        tests/test_model_io.cpp
+        tests/test_sampler_generate.cpp
     )
     target_link_libraries(nanollm_tests PRIVATE nanollm)
     target_include_directories(nanollm_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
