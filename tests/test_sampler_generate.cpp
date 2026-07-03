@@ -52,13 +52,26 @@ NANOLLM_TEST(generate_tokens_respects_max_and_eos_behavior) {
     gcfg.sampler.temperature = 0.0f;
     gcfg.sampler.seed = 1;
 
-    auto result = generate_text(model, tok, "hello", gcfg);
-    EXPECT_TRUE(result.prompt_tokens >= 1);
+    const std::string prompt = "hello";
+    auto result = generate_text(model, tok, prompt, gcfg);
+    const auto prompt_ids = tok.encode(prompt, /*add_bos=*/true, /*add_eos=*/false);
+    EXPECT_TRUE(result.prompt_tokens == static_cast<index_t>(prompt_ids.size()));
     EXPECT_TRUE(result.generated_tokens >= 1);
     EXPECT_TRUE(result.generated_tokens <= 8);
     EXPECT_TRUE(static_cast<index_t>(result.token_ids.size()) ==
                 result.prompt_tokens + result.generated_tokens);
-    EXPECT_TRUE(!result.text.empty());
+    for (std::size_t i = 0; i < prompt_ids.size(); ++i) {
+        EXPECT_TRUE(result.token_ids[i] == prompt_ids[i]);
+    }
+    EXPECT_TRUE(tok.decode(prompt_ids, true) == prompt);
+    const bool stopped_on_eos = result.token_ids.back() == tok.eos_id();
+    if (stopped_on_eos) {
+        EXPECT_TRUE(result.generated_tokens <= 8);
+    } else {
+        EXPECT_TRUE(result.generated_tokens == 8);
+    }
+    EXPECT_TRUE(result.text.size() >= prompt.size());
+    EXPECT_TRUE(result.text.compare(0, prompt.size(), prompt) == 0);
 }
 
 NANOLLM_TEST(generate_end_to_end_from_saved_files) {
@@ -86,9 +99,24 @@ NANOLLM_TEST(generate_end_to_end_from_saved_files) {
     GenerateConfig gcfg;
     gcfg.max_new_tokens = 5;
     gcfg.sampler.temperature = 0.0f;
-    auto result = generate_text(model, tokenizer, "hello you", gcfg);
-    EXPECT_TRUE(result.generated_tokens == 5 ||
-                (!result.token_ids.empty() && result.token_ids.back() == tokenizer.eos_id()));
+    const std::string prompt = "hello you";
+    auto result = generate_text(model, tokenizer, prompt, gcfg);
+    const auto prompt_ids = tokenizer.encode(prompt, /*add_bos=*/true, /*add_eos=*/false);
+    EXPECT_TRUE(result.prompt_tokens == static_cast<index_t>(prompt_ids.size()));
+    EXPECT_TRUE(static_cast<index_t>(result.token_ids.size()) ==
+                result.prompt_tokens + result.generated_tokens);
+    for (std::size_t i = 0; i < prompt_ids.size(); ++i) {
+        EXPECT_TRUE(result.token_ids[i] == prompt_ids[i]);
+    }
+    EXPECT_TRUE(tokenizer.decode(prompt_ids, true) == prompt);
+    const bool stopped_on_eos = result.token_ids.back() == tokenizer.eos_id();
+    if (stopped_on_eos) {
+        EXPECT_TRUE(result.generated_tokens >= 1);
+        EXPECT_TRUE(result.generated_tokens <= 5);
+    } else {
+        EXPECT_TRUE(result.generated_tokens == 5);
+    }
+    EXPECT_TRUE(result.text.compare(0, prompt.size(), prompt) == 0);
 
     std::filesystem::remove(model_path);
     std::filesystem::remove(tok_path);

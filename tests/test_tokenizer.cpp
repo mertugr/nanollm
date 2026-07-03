@@ -3,40 +3,122 @@
 
 #include <filesystem>
 #include <string>
+#include <vector>
 
 using namespace nanollm;
 
-NANOLLM_TEST(tokenizer_encode_decode_roundtrip_hello_you) {
+namespace {
+
+void expect_exact_roundtrip(const Tokenizer& tok, const std::string& text) {
+    const auto ids = tok.encode(text, /*add_bos=*/false, /*add_eos=*/false);
+    const std::string decoded = tok.decode(ids, /*skip_special=*/true);
+    EXPECT_TRUE(decoded == text);
+}
+
+}  // namespace
+
+NANOLLM_TEST(tokenizer_preserves_single_spaces_exactly) {
+    Tokenizer tok = make_tiny_test_tokenizer();
+    expect_exact_roundtrip(tok, "hello world");
+    expect_exact_roundtrip(tok, "hello you");
+    expect_exact_roundtrip(tok, "a b c");
+    const std::string hello_world = tok.decode(tok.encode("hello world", false, false), true);
+    EXPECT_TRUE(hello_world != "helloworld");
+    EXPECT_TRUE(hello_world == "hello world");
+}
+
+NANOLLM_TEST(tokenizer_preserves_multiple_leading_trailing_spaces) {
+    Tokenizer tok = make_tiny_test_tokenizer();
+    expect_exact_roundtrip(tok, "hello  world");
+    expect_exact_roundtrip(tok, "hello   you");
+    expect_exact_roundtrip(tok, " hello");
+    expect_exact_roundtrip(tok, "hello ");
+    expect_exact_roundtrip(tok, "  hello  world  ");
+    expect_exact_roundtrip(tok, " ");
+    expect_exact_roundtrip(tok, "   ");
+    expect_exact_roundtrip(tok, "");
+}
+
+NANOLLM_TEST(tokenizer_preserves_tabs_and_newlines) {
+    Tokenizer tok = make_tiny_test_tokenizer();
+    expect_exact_roundtrip(tok, "hello\tworld");
+    expect_exact_roundtrip(tok, "hello\nworld");
+    expect_exact_roundtrip(tok, "a b\tc\nd");
+}
+
+NANOLLM_TEST(tokenizer_encode_decode_with_specials_strips_only_controls) {
     Tokenizer tok = make_tiny_test_tokenizer();
     const auto ids = tok.encode("hello you", /*add_bos=*/true, /*add_eos=*/true);
-    EXPECT_TRUE(!ids.empty());
+    EXPECT_TRUE(ids.size() >= 3);
     EXPECT_TRUE(ids.front() == tok.bos_id());
     EXPECT_TRUE(ids.back() == tok.eos_id());
-    const std::string text = tok.decode(ids, /*skip_special=*/true);
-    EXPECT_TRUE(text == "hello you" || (text.find("hello") != std::string::npos && text.find("you") != std::string::npos));
+    EXPECT_TRUE(tok.decode(ids, /*skip_special=*/true) == "hello you");
+    EXPECT_TRUE(tok.decode(ids, /*skip_special=*/false) == "<s>hello you</s>");
 }
 
-NANOLLM_TEST(tokenizer_byte_fallback_and_unk) {
+NANOLLM_TEST(tokenizer_space_marker_is_atomic_not_byte_split) {
     Tokenizer tok = make_tiny_test_tokenizer();
-    const auto ids = tok.encode("z", false, false);
-    EXPECT_TRUE(ids.size() == 1);
-    const std::string piece = tok.token_piece(ids[0]);
-    EXPECT_TRUE(piece == "z" || piece.rfind("<0x", 0) == 0 || ids[0] == tok.unk_id());
+    // Use "z" so BPE cannot merge Ġ with the following letter.
+    const auto ids = tok.encode("a z", false, false);
+    EXPECT_TRUE(ids.size() == 3);
+    EXPECT_TRUE(tok.token_piece(ids[0]) == "a");
+    EXPECT_TRUE(tok.token_piece(ids[1]) == kSpaceMarker);
+    EXPECT_TRUE(tok.token_piece(ids[2]) == "z");
+    for (index_t id : ids) {
+        EXPECT_TRUE(!tok.is_byte_piece(tok.token_piece(id)));
+        const std::string& piece = tok.token_piece(id);
+        EXPECT_TRUE(piece != "<0xC4>");
+        EXPECT_TRUE(piece != "<0xA0>");
+    }
+    EXPECT_TRUE(tok.decode(ids, true) == "a z");
 }
 
-NANOLLM_TEST(tokenizer_save_load_roundtrip) {
+NANOLLM_TEST(tokenizer_byte_fallback_roundtrip) {
+    Tokenizer tok = make_tiny_test_tokenizer();
+    expect_exact_roundtrip(tok, "z");
+    expect_exact_roundtrip(tok, std::string("hello") + "\x01\x02" + "world");
+}
+
+NANOLLM_TEST(tokenizer_save_load_roundtrip_exact) {
     Tokenizer tok = make_tiny_test_tokenizer();
     const auto path = (std::filesystem::temp_directory_path() / "nanollm_tok_test.nllmtok").string();
     tok.save(path);
     Tokenizer loaded = Tokenizer::load(path);
     EXPECT_TRUE(loaded.vocab_size() == tok.vocab_size());
     EXPECT_TRUE(loaded.bos_id() == tok.bos_id());
-    const auto a = tok.encode("hello you", true, false);
-    const auto b = loaded.encode("hello you", true, false);
-    EXPECT_TRUE(a.size() == b.size());
-    for (std::size_t i = 0; i < a.size(); ++i) {
-        EXPECT_TRUE(a[i] == b[i]);
+    EXPECT_TRUE(loaded.eos_id() == tok.eos_id());
+    EXPECT_TRUE(loaded.unk_id() == tok.unk_id());
+
+    const std::vector<std::string> samples = {
+        "hello world",
+        "hello you",
+        "hello  world",
+        " a b c ",
+        "hello\tyou\n",
+    };
+    for (const auto& sample : samples) {
+        const auto a = tok.encode(sample, true, true);
+        const auto b = loaded.encode(sample, true, true);
+        EXPECT_TRUE(a.size() == b.size());
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            EXPECT_TRUE(a[i] == b[i]);
+        }
+        EXPECT_TRUE(tok.decode(a, true) == sample);
+        EXPECT_TRUE(loaded.decode(b, true) == sample);
+        EXPECT_TRUE(loaded.decode(a, true) == tok.decode(a, true));
     }
-    EXPECT_TRUE(loaded.decode(a, true) == tok.decode(a, true));
     std::filesystem::remove(path);
+}
+
+NANOLLM_TEST(tokenizer_special_ids_do_not_include_byte_or_space_marker) {
+    Tokenizer tok = make_tiny_test_tokenizer();
+    const auto space_ids = tok.encode(" ", false, false);
+    EXPECT_TRUE(space_ids.size() == 1);
+    EXPECT_TRUE(!tok.is_special(space_ids[0]));
+    EXPECT_TRUE(tok.token_piece(space_ids[0]) == kSpaceMarker);
+
+    const auto tab_ids = tok.encode("\t", false, false);
+    EXPECT_TRUE(tab_ids.size() == 1);
+    EXPECT_TRUE(!tok.is_special(tab_ids[0]));
+    EXPECT_TRUE(tok.is_byte_piece(tok.token_piece(tab_ids[0])));
 }

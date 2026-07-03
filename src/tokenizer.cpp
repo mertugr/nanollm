@@ -1,14 +1,14 @@
 #include "nanollm/tokenizer.hpp"
 
 #include <algorithm>
-#include <cctype>
 #include <cstring>
 #include <fstream>
 #include <limits>
-#include <sstream>
 
 namespace nanollm {
 namespace {
+
+constexpr std::size_t kSpaceMarkerLen = 2;  // UTF-8 for U+0120 "Ġ"
 
 void write_bytes(std::ostream& out, const void* data, std::size_t n) {
     out.write(static_cast<const char*>(data), static_cast<std::streamsize>(n));
@@ -45,12 +45,63 @@ std::string byte_token(unsigned char byte) {
     return s;
 }
 
-bool is_special_piece(const std::string& piece) {
-    return piece == "<unk>" || piece == "<s>" || piece == "</s>" || piece == "<pad>" ||
-           (piece.size() == 6 && piece.rfind("<0x", 0) == 0 && piece.back() == '>');
+bool starts_with_space_marker(const std::string& s, std::size_t pos) {
+    return pos + kSpaceMarkerLen <= s.size() &&
+           s.compare(pos, kSpaceMarkerLen, kSpaceMarker) == 0;
+}
+
+int hex_value(char c) {
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'A' && c <= 'F') {
+        return c - 'A' + 10;
+    }
+    if (c >= 'a' && c <= 'f') {
+        return c - 'a' + 10;
+    }
+    return -1;
 }
 
 }  // namespace
+
+bool Tokenizer::parse_byte_piece(const std::string& piece, unsigned char& byte) {
+    if (piece.size() != 6 || piece.rfind("<0x", 0) != 0 || piece.back() != '>') {
+        return false;
+    }
+    const int hi = hex_value(piece[3]);
+    const int lo = hex_value(piece[4]);
+    if (hi < 0 || lo < 0) {
+        return false;
+    }
+    byte = static_cast<unsigned char>((hi << 4) | lo);
+    return true;
+}
+
+bool Tokenizer::is_byte_piece(const std::string& piece) const {
+    unsigned char byte = 0;
+    return parse_byte_piece(piece, byte);
+}
+
+std::string Tokenizer::render_piece(const std::string& piece) {
+    unsigned char byte = 0;
+    if (parse_byte_piece(piece, byte)) {
+        return std::string(1, static_cast<char>(byte));
+    }
+
+    std::string out;
+    out.reserve(piece.size());
+    for (std::size_t i = 0; i < piece.size();) {
+        if (starts_with_space_marker(piece, i)) {
+            out.push_back(' ');
+            i += kSpaceMarkerLen;
+        } else {
+            out.push_back(piece[i]);
+            ++i;
+        }
+    }
+    return out;
+}
 
 void Tokenizer::rebuild_indexes() {
     token_to_id_.clear();
@@ -61,6 +112,9 @@ void Tokenizer::rebuild_indexes() {
     merge_ranks_.clear();
     for (std::size_t i = 0; i < merges_.size(); ++i) {
         merge_ranks_[merges_[i].first + "\x1F" + merges_[i].second] = static_cast<int>(i);
+    }
+    if (token_to_id_.find(kSpaceMarker) == token_to_id_.end()) {
+        throw ValueError("tokenizer vocab must include the space marker Ġ");
     }
 }
 
@@ -78,8 +132,8 @@ Tokenizer Tokenizer::from_vocab_and_merges(std::vector<std::string> vocab,
     tok.bos_id_ = bos_id;
     tok.eos_id_ = eos_id;
     tok.unk_id_ = unk_id;
-    if (bos_id < 0 || eos_id < 0 || unk_id < 0 ||
-        bos_id >= tok.vocab_size() || eos_id >= tok.vocab_size() || unk_id >= tok.vocab_size()) {
+    if (bos_id < 0 || eos_id < 0 || unk_id < 0 || bos_id >= tok.vocab_size() ||
+        eos_id >= tok.vocab_size() || unk_id >= tok.vocab_size()) {
         throw ValueError("tokenizer special ids out of range");
     }
     tok.rebuild_indexes();
@@ -97,37 +151,35 @@ bool Tokenizer::is_special(index_t id) const {
     if (id == bos_id_ || id == eos_id_ || id == unk_id_) {
         return true;
     }
-    return is_special_piece(token_piece(id));
+    const std::string& piece = token_piece(id);
+    return piece == "<pad>" || piece == "<unk>" || piece == "<s>" || piece == "</s>";
 }
 
-index_t Tokenizer::id_or_unk(const std::string& piece) const {
-    const auto it = token_to_id_.find(piece);
-    if (it == token_to_id_.end()) {
-        return unk_id_;
+std::vector<std::string> Tokenizer::split_to_symbols(const std::string& text) const {
+    std::vector<std::string> symbols;
+    symbols.reserve(text.size());
+    for (std::size_t i = 0; i < text.size();) {
+        if (starts_with_space_marker(text, i)) {
+            symbols.emplace_back(kSpaceMarker);
+            i += kSpaceMarkerLen;
+            continue;
+        }
+        symbols.emplace_back(1, text[i]);
+        ++i;
     }
-    return it->second;
+    return symbols;
 }
 
-std::vector<std::string> Tokenizer::bpe(const std::string& token) const {
-    if (token.empty()) {
-        return {};
+std::vector<std::string> Tokenizer::bpe_symbols(std::vector<std::string> symbols) const {
+    if (symbols.size() <= 1) {
+        return symbols;
     }
-    std::vector<std::string> word;
-    word.reserve(token.size());
-    for (char ch : token) {
-        const auto c = static_cast<unsigned char>(ch);
-        word.emplace_back(1, static_cast<char>(c));
-    }
-    if (word.size() == 1) {
-        return word;
-    }
-
-    while (true) {
+    while (symbols.size() > 1) {
         int best_rank = std::numeric_limits<int>::max();
         std::size_t best_i = 0;
         bool found = false;
-        for (std::size_t i = 0; i + 1 < word.size(); ++i) {
-            const auto it = merge_ranks_.find(word[i] + "\x1F" + word[i + 1]);
+        for (std::size_t i = 0; i + 1 < symbols.size(); ++i) {
+            const auto it = merge_ranks_.find(symbols[i] + "\x1F" + symbols[i + 1]);
             if (it != merge_ranks_.end() && it->second < best_rank) {
                 best_rank = it->second;
                 best_i = i;
@@ -137,10 +189,24 @@ std::vector<std::string> Tokenizer::bpe(const std::string& token) const {
         if (!found) {
             break;
         }
-        word[best_i] = word[best_i] + word[best_i + 1];
-        word.erase(word.begin() + static_cast<std::ptrdiff_t>(best_i + 1));
+        symbols[best_i] += symbols[best_i + 1];
+        symbols.erase(symbols.begin() + static_cast<std::ptrdiff_t>(best_i + 1));
     }
-    return word;
+    return symbols;
+}
+
+void Tokenizer::append_piece_ids(const std::string& piece, std::vector<index_t>& ids) const {
+    const auto it = token_to_id_.find(piece);
+    if (it != token_to_id_.end()) {
+        ids.push_back(it->second);
+        return;
+    }
+    for (char ch : piece) {
+        const auto byte = static_cast<unsigned char>(ch);
+        const std::string bt = byte_token(byte);
+        const auto bit = token_to_id_.find(bt);
+        ids.push_back(bit != token_to_id_.end() ? bit->second : unk_id_);
+    }
 }
 
 std::vector<index_t> Tokenizer::encode(const std::string& text, bool add_bos, bool add_eos) const {
@@ -149,39 +215,21 @@ std::vector<index_t> Tokenizer::encode(const std::string& text, bool add_bos, bo
         ids.push_back(bos_id_);
     }
 
-    std::size_t i = 0;
-    bool first_word = true;
-    while (i < text.size()) {
-        while (i < text.size() && std::isspace(static_cast<unsigned char>(text[i]))) {
-            ++i;
+    // GPT-2 style: every ASCII space becomes an atomic Ġ marker. Other bytes are
+    // kept as-is (tabs/newlines preserved through byte fallback if needed).
+    std::string marked;
+    marked.reserve(text.size() * 2);
+    for (char ch : text) {
+        if (ch == ' ') {
+            marked += kSpaceMarker;
+        } else {
+            marked.push_back(ch);
         }
-        if (i >= text.size()) {
-            break;
-        }
-        const std::size_t start = i;
-        while (i < text.size() && !std::isspace(static_cast<unsigned char>(text[i]))) {
-            ++i;
-        }
-        std::string word = text.substr(start, i - start);
-        if (!first_word) {
-            word = "Ġ" + word;
-        }
-        first_word = false;
+    }
 
-        const auto parts = bpe(word);
-        for (const auto& part : parts) {
-            const auto it = token_to_id_.find(part);
-            if (it != token_to_id_.end()) {
-                ids.push_back(it->second);
-                continue;
-            }
-            for (char ch : part) {
-                const auto byte = static_cast<unsigned char>(ch);
-                const std::string bt = byte_token(byte);
-                const auto bit = token_to_id_.find(bt);
-                ids.push_back(bit != token_to_id_.end() ? bit->second : unk_id_);
-            }
-        }
+    const auto symbols = bpe_symbols(split_to_symbols(marked));
+    for (const auto& symbol : symbols) {
+        append_piece_ids(symbol, ids);
     }
 
     if (add_eos) {
@@ -193,30 +241,10 @@ std::vector<index_t> Tokenizer::encode(const std::string& text, bool add_bos, bo
 std::string Tokenizer::decode(const std::vector<index_t>& tokens, bool skip_special) const {
     std::string out;
     for (index_t id : tokens) {
-        if (skip_special && is_special(id) && id != unk_id_) {
+        if (skip_special && is_special(id)) {
             continue;
         }
-        const std::string& piece = token_piece(id);
-        if (piece.rfind("<0x", 0) == 0 && piece.size() == 6 && piece.back() == '>') {
-            auto hex_val = [](char c) -> int {
-                if (c >= '0' && c <= '9') return c - '0';
-                if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-                if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-                return -1;
-            };
-            const int hi = hex_val(piece[3]);
-            const int lo = hex_val(piece[4]);
-            if (hi >= 0 && lo >= 0) {
-                out.push_back(static_cast<char>((hi << 4) | lo));
-                continue;
-            }
-        }
-        if (piece.rfind("Ġ", 0) == 0) {
-            out.push_back(' ');
-            out.append(piece.substr(std::strlen("Ġ")));
-        } else {
-            out += piece;
-        }
+        out += render_piece(token_piece(id));
     }
     return out;
 }
@@ -297,12 +325,13 @@ Tokenizer make_tiny_test_tokenizer() {
         "<unk>",
         "<s>",
         "</s>",
+        "<pad>",
     };
-    const std::string chars = "abcdefghijklmnopqrstuvwxyz ";
+    const std::string chars = "abcdefghijklmnopqrstuvwxyz";
     for (char c : chars) {
         vocab.emplace_back(1, c);
     }
-    vocab.push_back("Ġ");
+    vocab.emplace_back(kSpaceMarker);
     for (int b = 0; b < 256; ++b) {
         vocab.push_back(byte_token(static_cast<unsigned char>(b)));
     }
@@ -312,9 +341,18 @@ Tokenizer make_tiny_test_tokenizer() {
         {"l", "l"},
         {"he", "ll"},
         {"hell", "o"},
+        {"w", "o"},
+        {"wo", "r"},
+        {"wor", "l"},
+        {"worl", "d"},
         {"Ġ", "y"},
         {"Ġy", "o"},
         {"Ġyo", "u"},
+        {"Ġ", "w"},
+        {"Ġw", "o"},
+        {"Ġwo", "r"},
+        {"Ġwor", "l"},
+        {"Ġworl", "d"},
         {"a", "b"},
         {"c", "d"},
         {"Ġ", "a"},
@@ -335,7 +373,9 @@ Tokenizer make_tiny_test_tokenizer() {
         ensure(merge.first + merge.second);
     }
     ensure("hello");
+    ensure("world");
     ensure("Ġyou");
+    ensure("Ġworld");
 
     return Tokenizer::from_vocab_and_merges(std::move(vocab), merges, 1, 2, 0);
 }

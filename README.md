@@ -32,7 +32,7 @@ ctest --test-dir build --output-on-failure
 
 - Weight matrices use `[in_features, out_features]` (`x @ W`).
 - Decode requires `pos == cache.seq_len()`.
-- Tokenizer is GPT-2-style BPE with optional `<0xHH>` byte fallback.
+- Tokenizer is GPT-2-style BPE: ASCII spaces map to atomic `Ġ` markers and are restored on decode; other bytes use `<0xHH>` fallback.
 
 ## License
 
