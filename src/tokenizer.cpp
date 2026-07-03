@@ -8,8 +8,6 @@
 namespace nanollm {
 namespace {
 
-constexpr std::size_t kSpaceMarkerLen = 2;  // UTF-8 for U+0120 "Ġ"
-
 void write_bytes(std::ostream& out, const void* data, std::size_t n) {
     out.write(static_cast<const char*>(data), static_cast<std::streamsize>(n));
     if (!out) {
@@ -45,25 +43,32 @@ std::string byte_token(unsigned char byte) {
     return s;
 }
 
-bool starts_with_space_marker(const std::string& s, std::size_t pos) {
-    return pos + kSpaceMarkerLen <= s.size() &&
-           s.compare(pos, kSpaceMarkerLen, kSpaceMarker) == 0;
-}
-
 int hex_value(char c) {
-    if (c >= '0' && c <= '9') {
-        return c - '0';
-    }
-    if (c >= 'A' && c <= 'F') {
-        return c - 'A' + 10;
-    }
-    if (c >= 'a' && c <= 'f') {
-        return c - 'a' + 10;
-    }
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
     return -1;
 }
 
+std::string detect_space_marker(const std::unordered_map<std::string, index_t>& token_to_id) {
+    if (token_to_id.find(kSpaceMarkerSentencePiece) != token_to_id.end()) {
+        return kSpaceMarkerSentencePiece;
+    }
+    // llama2.c tokenizers store a literal ASCII space piece and space-prefixed words.
+    if (token_to_id.find(" ") != token_to_id.end()) {
+        return " ";
+    }
+    if (token_to_id.find(kSpaceMarkerGpt2) != token_to_id.end()) {
+        return kSpaceMarkerGpt2;
+    }
+    throw ValueError("tokenizer vocab must include space marker ▁, ' ', or Ġ");
+}
+
 }  // namespace
+
+bool Tokenizer::starts_with_marker(const std::string& s, std::size_t pos, const std::string& marker) {
+    return !marker.empty() && pos + marker.size() <= s.size() && s.compare(pos, marker.size(), marker) == 0;
+}
 
 bool Tokenizer::parse_byte_piece(const std::string& piece, unsigned char& byte) {
     if (piece.size() != 6 || piece.rfind("<0x", 0) != 0 || piece.back() != '>') {
@@ -88,13 +93,15 @@ std::string Tokenizer::render_piece(const std::string& piece) {
     if (parse_byte_piece(piece, byte)) {
         return std::string(1, static_cast<char>(byte));
     }
-
     std::string out;
     out.reserve(piece.size());
     for (std::size_t i = 0; i < piece.size();) {
-        if (starts_with_space_marker(piece, i)) {
+        if (starts_with_marker(piece, i, kSpaceMarkerSentencePiece)) {
             out.push_back(' ');
-            i += kSpaceMarkerLen;
+            i += std::strlen(kSpaceMarkerSentencePiece);
+        } else if (starts_with_marker(piece, i, kSpaceMarkerGpt2)) {
+            out.push_back(' ');
+            i += std::strlen(kSpaceMarkerGpt2);
         } else {
             out.push_back(piece[i]);
             ++i;
@@ -113,9 +120,33 @@ void Tokenizer::rebuild_indexes() {
     for (std::size_t i = 0; i < merges_.size(); ++i) {
         merge_ranks_[merges_[i].first + "\x1F" + merges_[i].second] = static_cast<int>(i);
     }
-    if (token_to_id_.find(kSpaceMarker) == token_to_id_.end()) {
-        throw ValueError("tokenizer vocab must include the space marker Ġ");
+    space_marker_ = detect_space_marker(token_to_id_);
+    if (!scores_.empty() && scores_.size() != vocab_.size()) {
+        throw ValueError("tokenizer scores size must match vocab size");
     }
+    if (merges_.empty() && scores_.empty()) {
+        throw ValueError("tokenizer requires merges or scores for BPE");
+    }
+}
+
+Tokenizer Tokenizer::from_data(TokenizerData data) {
+    if (data.vocab.empty()) {
+        throw ValueError("tokenizer vocab must be non-empty");
+    }
+    Tokenizer tok;
+    tok.vocab_ = std::move(data.vocab);
+    tok.merges_ = std::move(data.merges);
+    tok.scores_ = std::move(data.scores);
+    tok.bos_id_ = data.bos_id;
+    tok.eos_id_ = data.eos_id;
+    tok.unk_id_ = data.unk_id;
+    tok.add_dummy_prefix_ = data.add_dummy_prefix;
+    if (tok.bos_id_ < 0 || tok.eos_id_ < 0 || tok.unk_id_ < 0 || tok.bos_id_ >= tok.vocab_size() ||
+        tok.eos_id_ >= tok.vocab_size() || tok.unk_id_ >= tok.vocab_size()) {
+        throw ValueError("tokenizer special ids out of range");
+    }
+    tok.rebuild_indexes();
+    return tok;
 }
 
 Tokenizer Tokenizer::from_vocab_and_merges(std::vector<std::string> vocab,
@@ -123,21 +154,14 @@ Tokenizer Tokenizer::from_vocab_and_merges(std::vector<std::string> vocab,
                                            index_t bos_id,
                                            index_t eos_id,
                                            index_t unk_id) {
-    if (vocab.empty()) {
-        throw ValueError("tokenizer vocab must be non-empty");
-    }
-    Tokenizer tok;
-    tok.vocab_ = std::move(vocab);
-    tok.merges_ = std::move(merges);
-    tok.bos_id_ = bos_id;
-    tok.eos_id_ = eos_id;
-    tok.unk_id_ = unk_id;
-    if (bos_id < 0 || eos_id < 0 || unk_id < 0 || bos_id >= tok.vocab_size() ||
-        eos_id >= tok.vocab_size() || unk_id >= tok.vocab_size()) {
-        throw ValueError("tokenizer special ids out of range");
-    }
-    tok.rebuild_indexes();
-    return tok;
+    TokenizerData data;
+    data.vocab = std::move(vocab);
+    data.merges = std::move(merges);
+    data.bos_id = bos_id;
+    data.eos_id = eos_id;
+    data.unk_id = unk_id;
+    data.add_dummy_prefix = false;
+    return from_data(std::move(data));
 }
 
 const std::string& Tokenizer::token_piece(index_t id) const {
@@ -152,25 +176,29 @@ bool Tokenizer::is_special(index_t id) const {
         return true;
     }
     const std::string& piece = token_piece(id);
-    return piece == "<pad>" || piece == "<unk>" || piece == "<s>" || piece == "</s>";
+    return piece == "<pad>" || piece == "<unk>" || piece == "<s>" || piece == "</s>" ||
+           piece == "<|begin_of_text|>" || piece == "<|end_of_text|>";
 }
 
 std::vector<std::string> Tokenizer::split_to_symbols(const std::string& text) const {
     std::vector<std::string> symbols;
     symbols.reserve(text.size());
     for (std::size_t i = 0; i < text.size();) {
-        if (starts_with_space_marker(text, i)) {
-            symbols.emplace_back(kSpaceMarker);
-            i += kSpaceMarkerLen;
-            continue;
+        if (starts_with_marker(text, i, kSpaceMarkerSentencePiece)) {
+            symbols.emplace_back(kSpaceMarkerSentencePiece);
+            i += std::strlen(kSpaceMarkerSentencePiece);
+        } else if (starts_with_marker(text, i, kSpaceMarkerGpt2)) {
+            symbols.emplace_back(kSpaceMarkerGpt2);
+            i += std::strlen(kSpaceMarkerGpt2);
+        } else {
+            symbols.emplace_back(1, text[i]);
+            ++i;
         }
-        symbols.emplace_back(1, text[i]);
-        ++i;
     }
     return symbols;
 }
 
-std::vector<std::string> Tokenizer::bpe_symbols(std::vector<std::string> symbols) const {
+std::vector<std::string> Tokenizer::bpe_merge_ranks(std::vector<std::string> symbols) const {
     if (symbols.size() <= 1) {
         return symbols;
     }
@@ -195,6 +223,39 @@ std::vector<std::string> Tokenizer::bpe_symbols(std::vector<std::string> symbols
     return symbols;
 }
 
+std::vector<index_t> Tokenizer::bpe_scores(std::vector<index_t> tokens) const {
+    if (tokens.size() <= 1) {
+        return tokens;
+    }
+    while (tokens.size() > 1) {
+        f32 best_score = -1e10f;
+        index_t best_id = -1;
+        std::size_t best_i = 0;
+        bool found = false;
+        for (std::size_t i = 0; i + 1 < tokens.size(); ++i) {
+            const std::string merged =
+                vocab_[static_cast<std::size_t>(tokens[i])] + vocab_[static_cast<std::size_t>(tokens[i + 1])];
+            const auto it = token_to_id_.find(merged);
+            if (it == token_to_id_.end()) {
+                continue;
+            }
+            const f32 score = scores_[static_cast<std::size_t>(it->second)];
+            if (!found || score > best_score) {
+                best_score = score;
+                best_id = it->second;
+                best_i = i;
+                found = true;
+            }
+        }
+        if (!found) {
+            break;
+        }
+        tokens[best_i] = best_id;
+        tokens.erase(tokens.begin() + static_cast<std::ptrdiff_t>(best_i + 1));
+    }
+    return tokens;
+}
+
 void Tokenizer::append_piece_ids(const std::string& piece, std::vector<index_t>& ids) const {
     const auto it = token_to_id_.find(piece);
     if (it != token_to_id_.end()) {
@@ -215,21 +276,40 @@ std::vector<index_t> Tokenizer::encode(const std::string& text, bool add_bos, bo
         ids.push_back(bos_id_);
     }
 
-    // GPT-2 style: every ASCII space becomes an atomic Ġ marker. Other bytes are
-    // kept as-is (tabs/newlines preserved through byte fallback if needed).
     std::string marked;
-    marked.reserve(text.size() * 2);
+    marked.reserve(text.size() * 2 + space_marker_.size());
+    if (add_dummy_prefix_ && !text.empty()) {
+        marked += space_marker_;
+    }
     for (char ch : text) {
         if (ch == ' ') {
-            marked += kSpaceMarker;
+            marked += space_marker_;
         } else {
             marked.push_back(ch);
         }
     }
 
-    const auto symbols = bpe_symbols(split_to_symbols(marked));
-    for (const auto& symbol : symbols) {
-        append_piece_ids(symbol, ids);
+    if (!scores_.empty()) {
+        std::vector<index_t> pieces;
+        for (const auto& symbol : split_to_symbols(marked)) {
+            const auto it = token_to_id_.find(symbol);
+            if (it != token_to_id_.end()) {
+                pieces.push_back(it->second);
+            } else {
+                for (char ch : symbol) {
+                    const std::string bt = byte_token(static_cast<unsigned char>(ch));
+                    const auto bit = token_to_id_.find(bt);
+                    pieces.push_back(bit != token_to_id_.end() ? bit->second : unk_id_);
+                }
+            }
+        }
+        const auto merged = bpe_scores(std::move(pieces));
+        ids.insert(ids.end(), merged.begin(), merged.end());
+    } else {
+        const auto symbols = bpe_merge_ranks(split_to_symbols(marked));
+        for (const auto& symbol : symbols) {
+            append_piece_ids(symbol, ids);
+        }
     }
 
     if (add_eos) {
@@ -259,6 +339,7 @@ void Tokenizer::save(const std::string& path) const {
     write_pod<std::int64_t>(out, bos_id_);
     write_pod<std::int64_t>(out, eos_id_);
     write_pod<std::int64_t>(out, unk_id_);
+    write_pod<std::uint8_t>(out, add_dummy_prefix_ ? 1 : 0);
     write_pod<std::uint32_t>(out, static_cast<std::uint32_t>(vocab_.size()));
     for (const auto& piece : vocab_) {
         if (piece.size() > 0xFFFFu) {
@@ -277,6 +358,10 @@ void Tokenizer::save(const std::string& path) const {
         write_pod<std::uint32_t>(out, static_cast<std::uint32_t>(left->second));
         write_pod<std::uint32_t>(out, static_cast<std::uint32_t>(right->second));
     }
+    write_pod<std::uint8_t>(out, scores_.empty() ? 0 : 1);
+    if (!scores_.empty()) {
+        write_bytes(out, scores_.data(), scores_.size() * sizeof(f32));
+    }
 }
 
 Tokenizer Tokenizer::load(const std::string& path) {
@@ -289,95 +374,123 @@ Tokenizer Tokenizer::load(const std::string& path) {
     if (std::memcmp(magic, kTokenizerMagic, 4) != 0) {
         throw IoError("invalid tokenizer magic");
     }
-    if (read_pod<std::uint32_t>(in) != kTokenizerFormatVersion) {
+    const auto version = read_pod<std::uint32_t>(in);
+    if (version != 1 && version != kTokenizerFormatVersion) {
         throw IoError("unsupported tokenizer format version");
     }
-    const auto bos = read_pod<std::int64_t>(in);
-    const auto eos = read_pod<std::int64_t>(in);
-    const auto unk = read_pod<std::int64_t>(in);
+    TokenizerData data;
+    data.bos_id = read_pod<std::int64_t>(in);
+    data.eos_id = read_pod<std::int64_t>(in);
+    data.unk_id = read_pod<std::int64_t>(in);
+    if (version >= 2) {
+        data.add_dummy_prefix = read_pod<std::uint8_t>(in) != 0;
+    }
     const auto vocab_size = read_pod<std::uint32_t>(in);
-    std::vector<std::string> vocab;
-    vocab.reserve(vocab_size);
+    data.vocab.reserve(vocab_size);
     for (std::uint32_t i = 0; i < vocab_size; ++i) {
         const auto len = read_pod<std::uint16_t>(in);
         std::string piece(len, '\0');
         if (len > 0) {
             read_bytes(in, piece.data(), len);
         }
-        vocab.push_back(std::move(piece));
+        data.vocab.push_back(std::move(piece));
     }
     const auto merge_count = read_pod<std::uint32_t>(in);
-    std::vector<std::pair<std::string, std::string>> merges;
-    merges.reserve(merge_count);
+    data.merges.reserve(merge_count);
     for (std::uint32_t i = 0; i < merge_count; ++i) {
         const auto left = read_pod<std::uint32_t>(in);
         const auto right = read_pod<std::uint32_t>(in);
         if (left >= vocab_size || right >= vocab_size) {
             throw IoError("merge id out of range");
         }
-        merges.emplace_back(vocab[left], vocab[right]);
+        data.merges.emplace_back(data.vocab[left], data.vocab[right]);
     }
-    return from_vocab_and_merges(std::move(vocab), std::move(merges), bos, eos, unk);
+    if (version >= 2) {
+        const auto has_scores = read_pod<std::uint8_t>(in) != 0;
+        if (has_scores) {
+            data.scores.resize(vocab_size);
+            read_bytes(in, data.scores.data(), vocab_size * sizeof(f32));
+        }
+    }
+    if (data.merges.empty() && data.scores.empty()) {
+        // v1 tiny tokenizers always had merges.
+        throw IoError("tokenizer file missing merges and scores");
+    }
+    return from_data(std::move(data));
 }
 
-Tokenizer make_tiny_test_tokenizer() {
-    std::vector<std::string> vocab = {
-        "<unk>",
-        "<s>",
-        "</s>",
-        "<pad>",
-    };
-    const std::string chars = "abcdefghijklmnopqrstuvwxyz";
-    for (char c : chars) {
-        vocab.emplace_back(1, c);
-    }
-    vocab.emplace_back(kSpaceMarker);
-    for (int b = 0; b < 256; ++b) {
-        vocab.push_back(byte_token(static_cast<unsigned char>(b)));
-    }
+namespace {
 
-    const std::vector<std::pair<std::string, std::string>> merges = {
-        {"h", "e"},
-        {"l", "l"},
-        {"he", "ll"},
-        {"hell", "o"},
-        {"w", "o"},
-        {"wo", "r"},
-        {"wor", "l"},
-        {"worl", "d"},
-        {"Ġ", "y"},
-        {"Ġy", "o"},
-        {"Ġyo", "u"},
-        {"Ġ", "w"},
-        {"Ġw", "o"},
-        {"Ġwo", "r"},
-        {"Ġwor", "l"},
-        {"Ġworl", "d"},
-        {"a", "b"},
-        {"c", "d"},
-        {"Ġ", "a"},
-        {"Ġ", "b"},
-        {"Ġ", "c"},
-        {"Ġ", "h"},
-        {"Ġ", "t"},
-    };
-
+void ensure_bytes(std::vector<std::string>& vocab) {
     auto ensure = [&](const std::string& piece) {
         if (std::find(vocab.begin(), vocab.end(), piece) == vocab.end()) {
             vocab.push_back(piece);
         }
     };
-    for (const auto& merge : merges) {
-        ensure(merge.first);
-        ensure(merge.second);
-        ensure(merge.first + merge.second);
+    for (int b = 0; b < 256; ++b) {
+        ensure(byte_token(static_cast<unsigned char>(b)));
     }
-    ensure("hello");
-    ensure("world");
-    ensure("Ġyou");
-    ensure("Ġworld");
+}
 
+}  // namespace
+
+Tokenizer make_tiny_test_tokenizer() {
+    std::vector<std::string> vocab = {"<unk>", "<s>", "</s>", "<pad>"};
+    for (char c : std::string("abcdefghijklmnopqrstuvwxyz")) {
+        vocab.emplace_back(1, c);
+    }
+    vocab.emplace_back(kSpaceMarkerGpt2);
+    ensure_bytes(vocab);
+    const std::vector<std::pair<std::string, std::string>> merges = {
+        {"h", "e"}, {"l", "l"}, {"he", "ll"}, {"hell", "o"},
+        {"w", "o"}, {"wo", "r"}, {"wor", "l"}, {"worl", "d"},
+        {"Ġ", "y"}, {"Ġy", "o"}, {"Ġyo", "u"},
+        {"Ġ", "w"}, {"Ġw", "o"}, {"Ġwo", "r"}, {"Ġwor", "l"}, {"Ġworl", "d"},
+        {"a", "b"}, {"c", "d"}, {"Ġ", "a"}, {"Ġ", "b"}, {"Ġ", "c"}, {"Ġ", "h"}, {"Ġ", "t"},
+    };
+    auto ensure = [&](const std::string& piece) {
+        if (std::find(vocab.begin(), vocab.end(), piece) == vocab.end()) vocab.push_back(piece);
+    };
+    for (const auto& m : merges) {
+        ensure(m.first); ensure(m.second); ensure(m.first + m.second);
+    }
+    ensure("hello"); ensure("world"); ensure("Ġyou"); ensure("Ġworld");
     return Tokenizer::from_vocab_and_merges(std::move(vocab), merges, 1, 2, 0);
+}
+
+Tokenizer make_tiny_sentencepiece_test_tokenizer() {
+    TokenizerData data;
+    data.vocab = {"<unk>", "<s>", "</s>", "<pad>"};
+    for (char c : std::string("abcdefghijklmnopqrstuvwxyz")) {
+        data.vocab.emplace_back(1, c);
+    }
+    data.vocab.emplace_back(kSpaceMarkerSentencePiece);
+    ensure_bytes(data.vocab);
+    auto ensure = [&](const std::string& piece) {
+        if (std::find(data.vocab.begin(), data.vocab.end(), piece) == data.vocab.end()) {
+            data.vocab.push_back(piece);
+        }
+    };
+    const std::vector<std::string> extras = {
+        "he", "ll", "hell", "hello", "wo", "wor", "worl", "world",
+        "▁y", "▁yo", "▁you", "▁w", "▁wo", "▁wor", "▁worl", "▁world", "▁a", "▁b", "▁c",
+    };
+    for (const auto& e : extras) ensure(e);
+    data.scores.assign(data.vocab.size(), -10.0f);
+    auto set_score = [&](const std::string& piece, f32 score) {
+        const auto it = std::find(data.vocab.begin(), data.vocab.end(), piece);
+        data.scores[static_cast<std::size_t>(it - data.vocab.begin())] = score;
+    };
+    f32 s = 0.0f;
+    for (const auto& e : extras) {
+        set_score(e, s);
+        s += 1.0f;
+    }
+    data.bos_id = 1;
+    data.eos_id = 2;
+    data.unk_id = 0;
+    data.add_dummy_prefix = true;
+    return Tokenizer::from_data(std::move(data));
 }
 
 }  // namespace nanollm

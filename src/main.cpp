@@ -3,6 +3,7 @@
 #include "nanollm/model_io.hpp"
 #include "nanollm/tokenizer.hpp"
 
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -24,7 +25,13 @@ void print_usage(const char* argv0) {
         << "  --no-bos             do not prepend BOS\n"
         << "\nwrite-synthetic options:\n"
         << "  --seed N             default 0xC0FFEE\n"
-        << "  --dim N --layers N --heads N --kv-heads N --vocab N --ffn N --context N\n";
+        << "  --dim N --layers N --heads N --kv-heads N --ffn N --context N\n"
+        << "\nReal small checkpoints (Phase 3):\n"
+        << "  tools/fetch_tiny_model.sh models/tiny\n"
+        << "  python3 tools/export_checkpoint.py --llama2c models/tiny/stories15M.bin \\\n"
+        << "      --tokenizer-bin models/tiny/tokenizer.bin \\\n"
+        << "      --model-out models/tiny/stories15M.nanollm \\\n"
+        << "      --tokenizer-out models/tiny/stories15M.nllmtok\n";
 }
 
 bool has_flag(int argc, char** argv, const char* flag) {
@@ -72,6 +79,9 @@ int cmd_generate(int argc, char** argv) {
     auto file = nanollm::load_model(model_path);
     nanollm::LlamaModel model(file.config, std::move(file.weights));
     nanollm::Tokenizer tokenizer = nanollm::Tokenizer::load(tok_path);
+    if (tokenizer.vocab_size() != model.config().vocab_size) {
+        throw std::runtime_error("tokenizer vocab_size does not match model vocab_size");
+    }
 
     nanollm::GenerateConfig cfg;
     cfg.max_new_tokens = static_cast<nanollm::index_t>(get_ll(argc, argv, "--max-tokens", 32));
@@ -81,13 +91,22 @@ int cmd_generate(int argc, char** argv) {
     cfg.sampler.top_p = get_f(argc, argv, "--top-p", 0.95f);
     cfg.sampler.seed = static_cast<std::uint64_t>(get_ll(argc, argv, "--seed", 42));
 
+    const auto t0 = std::chrono::steady_clock::now();
     const auto result = nanollm::generate_text(model, tokenizer, prompt, cfg,
                                                [](nanollm::index_t, const std::string& piece) {
                                                    std::cout << piece << std::flush;
                                                });
+    const auto t1 = std::chrono::steady_clock::now();
+    const double secs = std::chrono::duration<double>(t1 - t0).count();
     std::cout << "\n";
     std::cerr << "prompt_tokens=" << result.prompt_tokens
-              << " generated_tokens=" << result.generated_tokens << "\n";
+              << " generated_tokens=" << result.generated_tokens
+              << " secs=" << secs;
+    if (result.generated_tokens > 0 && secs > 0.0) {
+        std::cerr << " tok/s=" << (static_cast<double>(result.generated_tokens) / secs);
+    }
+    std::cerr << " space_marker=" << tokenizer.space_marker()
+              << " score_bpe=" << (tokenizer.uses_score_bpe() ? "1" : "0") << "\n";
     return 0;
 }
 

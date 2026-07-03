@@ -9,10 +9,17 @@ using namespace nanollm;
 
 namespace {
 
+std::string expected_decode(const Tokenizer& tok, const std::string& text) {
+    if (tok.add_dummy_prefix() && !text.empty()) {
+        return " " + text;
+    }
+    return text;
+}
+
 void expect_exact_roundtrip(const Tokenizer& tok, const std::string& text) {
     const auto ids = tok.encode(text, /*add_bos=*/false, /*add_eos=*/false);
     const std::string decoded = tok.decode(ids, /*skip_special=*/true);
-    EXPECT_TRUE(decoded == text);
+    EXPECT_TRUE(decoded == expected_decode(tok, text));
 }
 
 }  // namespace
@@ -62,7 +69,7 @@ NANOLLM_TEST(tokenizer_space_marker_is_atomic_not_byte_split) {
     const auto ids = tok.encode("a z", false, false);
     EXPECT_TRUE(ids.size() == 3);
     EXPECT_TRUE(tok.token_piece(ids[0]) == "a");
-    EXPECT_TRUE(tok.token_piece(ids[1]) == kSpaceMarker);
+    EXPECT_TRUE(tok.token_piece(ids[1]) == kSpaceMarkerGpt2);
     EXPECT_TRUE(tok.token_piece(ids[2]) == "z");
     for (index_t id : ids) {
         EXPECT_TRUE(!tok.is_byte_piece(tok.token_piece(id)));
@@ -115,10 +122,43 @@ NANOLLM_TEST(tokenizer_special_ids_do_not_include_byte_or_space_marker) {
     const auto space_ids = tok.encode(" ", false, false);
     EXPECT_TRUE(space_ids.size() == 1);
     EXPECT_TRUE(!tok.is_special(space_ids[0]));
-    EXPECT_TRUE(tok.token_piece(space_ids[0]) == kSpaceMarker);
+    EXPECT_TRUE(tok.token_piece(space_ids[0]) == kSpaceMarkerGpt2);
 
     const auto tab_ids = tok.encode("\t", false, false);
     EXPECT_TRUE(tab_ids.size() == 1);
     EXPECT_TRUE(!tok.is_special(tab_ids[0]));
     EXPECT_TRUE(tok.is_byte_piece(tok.token_piece(tab_ids[0])));
+}
+
+NANOLLM_TEST(tokenizer_sentencepiece_preserves_spaces_with_dummy_prefix) {
+    Tokenizer tok = make_tiny_sentencepiece_test_tokenizer();
+    EXPECT_TRUE(tok.space_marker() == kSpaceMarkerSentencePiece);
+    EXPECT_TRUE(tok.uses_score_bpe());
+    EXPECT_TRUE(tok.add_dummy_prefix());
+    expect_exact_roundtrip(tok, "hello world");
+    expect_exact_roundtrip(tok, "hello  world");
+    expect_exact_roundtrip(tok, "hello you");
+    const std::string decoded = tok.decode(tok.encode("hello world", false, false), true);
+    EXPECT_TRUE(decoded == " hello world");
+    EXPECT_TRUE(decoded != "helloworld");
+    EXPECT_TRUE(decoded != "hello world");  // dummy prefix must remain as leading space
+}
+
+NANOLLM_TEST(tokenizer_v2_save_load_preserves_scores_and_prefix_flag) {
+    Tokenizer tok = make_tiny_sentencepiece_test_tokenizer();
+    const auto path = (std::filesystem::temp_directory_path() / "nanollm_sp_tok.nllmtok").string();
+    tok.save(path);
+    Tokenizer loaded = Tokenizer::load(path);
+    EXPECT_TRUE(loaded.uses_score_bpe());
+    EXPECT_TRUE(loaded.add_dummy_prefix());
+    EXPECT_TRUE(loaded.space_marker() == kSpaceMarkerSentencePiece);
+    const std::string sample = "hello you";
+    const auto a = tok.encode(sample, true, true);
+    const auto b = loaded.encode(sample, true, true);
+    EXPECT_TRUE(a.size() == b.size());
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        EXPECT_TRUE(a[i] == b[i]);
+    }
+    EXPECT_TRUE(loaded.decode(b, true) == expected_decode(loaded, sample));
+    std::filesystem::remove(path);
 }
