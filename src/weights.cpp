@@ -1,0 +1,135 @@
+#include "nanollm/weights.hpp"
+
+#include <string>
+
+namespace nanollm {
+namespace {
+
+void require_shape(const Tensor& t, const Shape& expected, const char* name) {
+    if (t.shape() != expected) {
+        throw ShapeError(std::string(name) + " shape mismatch: got " + t.shape().to_string() +
+                         ", expected " + expected.to_string());
+    }
+    if (!t.is_contiguous()) {
+        throw ValueError(std::string(name) + " must be contiguous");
+    }
+}
+
+std::uint32_t mix_seed(std::uint32_t seed, std::uint32_t salt) {
+    std::uint32_t x = seed ^ (salt * 0x9E3779B9u);
+    x ^= x >> 16;
+    x *= 0x7FEB352Du;
+    x ^= x >> 15;
+    x *= 0x846CA68Bu;
+    x ^= x >> 16;
+    return x;
+}
+
+}  // namespace
+
+void validate_model_config(const ModelConfig& config) {
+    if (config.dim <= 0 || config.n_layers <= 0 || config.n_heads <= 0 || config.n_kv_heads <= 0 ||
+        config.vocab_size <= 0 || config.ffn_dim <= 0 || config.context_len <= 0) {
+        throw ValueError("ModelConfig fields must be positive");
+    }
+    if (config.dim % config.n_heads != 0) {
+        throw ValueError("dim must be divisible by n_heads");
+    }
+    if (config.n_heads % config.n_kv_heads != 0) {
+        throw ValueError("n_heads must be divisible by n_kv_heads");
+    }
+    if (config.head_dim() % 2 != 0) {
+        throw ValueError("head_dim must be even for RoPE");
+    }
+    if (!(config.rope_theta > 0.0f) || !(config.norm_eps > 0.0f)) {
+        throw ValueError("rope_theta and norm_eps must be positive");
+    }
+}
+
+void TransformerLayerWeights::validate(const ModelConfig& config) const {
+    validate_model_config(config);
+    const index_t dim = config.dim;
+    const index_t head_dim = config.head_dim();
+    const index_t q_dim = config.n_heads * head_dim;
+    const index_t kv_dim = config.n_kv_heads * head_dim;
+    require_shape(attn_norm, Shape{dim}, "attn_norm");
+    require_shape(wq, Shape{dim, q_dim}, "wq");
+    require_shape(wk, Shape{dim, kv_dim}, "wk");
+    require_shape(wv, Shape{dim, kv_dim}, "wv");
+    require_shape(wo, Shape{q_dim, dim}, "wo");
+    require_shape(ffn_norm, Shape{dim}, "ffn_norm");
+    require_shape(w_gate, Shape{dim, config.ffn_dim}, "w_gate");
+    require_shape(w_up, Shape{dim, config.ffn_dim}, "w_up");
+    require_shape(w_down, Shape{config.ffn_dim, dim}, "w_down");
+}
+
+void ModelWeights::validate(const ModelConfig& config) const {
+    validate_model_config(config);
+    require_shape(tok_embeddings, Shape{config.vocab_size, config.dim}, "tok_embeddings");
+    require_shape(final_norm, Shape{config.dim}, "final_norm");
+    require_shape(lm_head, Shape{config.dim, config.vocab_size}, "lm_head");
+    if (static_cast<index_t>(layers.size()) != config.n_layers) {
+        throw ShapeError("weights.layers size must equal n_layers");
+    }
+    for (const auto& layer : layers) {
+        layer.validate(config);
+    }
+}
+
+void fill_synthetic(Tensor& tensor, std::uint32_t seed, f32 scale) {
+    if (!tensor.is_contiguous()) {
+        throw ValueError("fill_synthetic requires a contiguous tensor");
+    }
+    if (!(scale > 0.0f)) {
+        throw ValueError("fill_synthetic scale must be positive");
+    }
+    std::uint32_t state = seed ? seed : 1u;
+    f32* data = tensor.data();
+    const index_t n = tensor.numel();
+    for (index_t i = 0; i < n; ++i) {
+        state = state * 1664525u + 1013904223u;
+        const f32 unit = static_cast<f32>(state >> 8) / static_cast<f32>(1u << 24);
+        data[i] = (unit * 2.0f - 1.0f) * scale;
+    }
+}
+
+ModelWeights make_synthetic_weights(const ModelConfig& config, std::uint32_t seed) {
+    validate_model_config(config);
+    ModelWeights weights;
+    weights.tok_embeddings = Tensor::empty({config.vocab_size, config.dim});
+    fill_synthetic(weights.tok_embeddings, mix_seed(seed, 1), 0.02f);
+
+    weights.layers.resize(static_cast<std::size_t>(config.n_layers));
+    const index_t head_dim = config.head_dim();
+    const index_t q_dim = config.n_heads * head_dim;
+    const index_t kv_dim = config.n_kv_heads * head_dim;
+
+    for (index_t li = 0; li < config.n_layers; ++li) {
+        auto& layer = weights.layers[static_cast<std::size_t>(li)];
+        const std::uint32_t base = mix_seed(seed, static_cast<std::uint32_t>(1000 + li));
+        layer.attn_norm = Tensor::full({config.dim}, 1.0f);
+        layer.ffn_norm = Tensor::full({config.dim}, 1.0f);
+        layer.wq = Tensor::empty({config.dim, q_dim});
+        layer.wk = Tensor::empty({config.dim, kv_dim});
+        layer.wv = Tensor::empty({config.dim, kv_dim});
+        layer.wo = Tensor::empty({q_dim, config.dim});
+        layer.w_gate = Tensor::empty({config.dim, config.ffn_dim});
+        layer.w_up = Tensor::empty({config.dim, config.ffn_dim});
+        layer.w_down = Tensor::empty({config.ffn_dim, config.dim});
+        fill_synthetic(layer.wq, mix_seed(base, 1));
+        fill_synthetic(layer.wk, mix_seed(base, 2));
+        fill_synthetic(layer.wv, mix_seed(base, 3));
+        fill_synthetic(layer.wo, mix_seed(base, 4));
+        fill_synthetic(layer.w_gate, mix_seed(base, 5));
+        fill_synthetic(layer.w_up, mix_seed(base, 6));
+        fill_synthetic(layer.w_down, mix_seed(base, 7));
+    }
+
+    weights.final_norm = Tensor::full({config.dim}, 1.0f);
+    weights.lm_head = Tensor::empty({config.dim, config.vocab_size});
+    fill_synthetic(weights.lm_head, mix_seed(seed, 9), 0.02f);
+    weights.validate(config);
+    return weights;
+}
+
+}  // namespace nanollm
