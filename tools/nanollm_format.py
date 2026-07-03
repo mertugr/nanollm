@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""Binary writers for .nanollm / .nllmtok / .meta.txt sidecars."""
+from __future__ import annotations
+
+import json
+import struct
+from pathlib import Path
+from typing import BinaryIO, Iterable
+
+import numpy as np
+
+NLLM_MAGIC = b"NLLM"
+NLLM_VERSION = 1
+NTOK_MAGIC = b"NTOK"
+NTOK_VERSION = 2
+MAX_DIMS = 4
+META_VERSION = 1
+
+
+def transpose_out_in(weight: np.ndarray) -> np.ndarray:
+    if weight.ndim != 2:
+        raise ValueError("expected rank-2 weight")
+    return np.ascontiguousarray(weight.T)
+
+
+def write_tensor(out: BinaryIO, array: np.ndarray) -> None:
+    arr = np.ascontiguousarray(array.astype(np.float32, copy=False))
+    if arr.ndim == 0 or arr.ndim > MAX_DIMS:
+        raise ValueError(f"unsupported tensor rank {arr.ndim}")
+    out.write(struct.pack("<I", arr.ndim))
+    dims = list(arr.shape) + [0] * (MAX_DIMS - arr.ndim)
+    out.write(struct.pack("<" + "q" * MAX_DIMS, *dims))
+    out.write(struct.pack("<q", arr.size))
+    out.write(arr.tobytes(order="C"))
+
+
+def write_model(
+    path: Path,
+    *,
+    dim: int,
+    n_layers: int,
+    n_heads: int,
+    n_kv_heads: int,
+    vocab_size: int,
+    ffn_dim: int,
+    context_len: int,
+    rope_theta: float,
+    norm_eps: float,
+    bos_id: int,
+    eos_id: int,
+    unk_id: int,
+    tie_embeddings: bool,
+    tok_embeddings: np.ndarray,
+    layers: list[dict[str, np.ndarray]],
+    final_norm: np.ndarray,
+    lm_head: np.ndarray | None,
+) -> None:
+    if tok_embeddings.shape != (vocab_size, dim):
+        raise ValueError(
+            f"tok_embeddings shape {tok_embeddings.shape} != ({vocab_size}, {dim})"
+        )
+    if not tie_embeddings:
+        if lm_head is None or lm_head.shape != (dim, vocab_size):
+            raise ValueError("lm_head must have shape [dim, vocab_size] when not tied")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("wb") as out:
+        out.write(NLLM_MAGIC)
+        out.write(struct.pack("<I", NLLM_VERSION))
+        out.write(
+            struct.pack(
+                "<7q2f3qB",
+                dim,
+                n_layers,
+                n_heads,
+                n_kv_heads,
+                vocab_size,
+                ffn_dim,
+                context_len,
+                float(rope_theta),
+                float(norm_eps),
+                bos_id,
+                eos_id,
+                unk_id,
+                1 if tie_embeddings else 0,
+            )
+        )
+        write_tensor(out, tok_embeddings)
+        for layer in layers:
+            for key in (
+                "attn_norm", "wq", "wk", "wv", "wo",
+                "ffn_norm", "w_gate", "w_up", "w_down",
+            ):
+                write_tensor(out, layer[key])
+        write_tensor(out, final_norm)
+        if tie_embeddings:
+            out.write(struct.pack("<B", 1))
+        else:
+            out.write(struct.pack("<B", 0))
+            write_tensor(out, lm_head)
+
+
+def write_tokenizer(
+    path: Path,
+    vocab: list[bytes],
+    *,
+    bos_id: int,
+    eos_id: int,
+    unk_id: int,
+    add_dummy_prefix: bool,
+    merges: Iterable[tuple[int, int]] = (),
+    scores: list[float] | None = None,
+) -> None:
+    merges_list = list(merges)
+    if not merges_list and not scores:
+        raise ValueError("tokenizer export requires merges or scores")
+    if scores is not None and len(scores) != len(vocab):
+        raise ValueError("scores length must match vocab")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("wb") as out:
+        out.write(NTOK_MAGIC)
+        out.write(struct.pack("<I", NTOK_VERSION))
+        out.write(struct.pack("<q", bos_id))
+        out.write(struct.pack("<q", eos_id))
+        out.write(struct.pack("<q", unk_id))
+        out.write(struct.pack("<B", 1 if add_dummy_prefix else 0))
+        out.write(struct.pack("<I", len(vocab)))
+        for piece in vocab:
+            if len(piece) > 0xFFFF:
+                raise ValueError("vocab piece too long")
+            out.write(struct.pack("<H", len(piece)))
+            out.write(piece)
+        out.write(struct.pack("<I", len(merges_list)))
+        for left, right in merges_list:
+            out.write(struct.pack("<II", left, right))
+        out.write(struct.pack("<B", 0 if not scores else 1))
+        if scores:
+            out.write(np.asarray(scores, dtype=np.float32).tobytes(order="C"))
+
+
+def _meta_paths(path: Path) -> tuple[Path, Path, Path]:
+    """Return (meta.json, meta.txt, chat_template.jinja) paths."""
+    path = Path(path)
+    if path.name.endswith(".meta.json"):
+        stem = path.name[: -len(".meta.json")]
+        base = path.with_name(stem)
+    elif path.suffix == ".json":
+        base = path.with_suffix("")
+    else:
+        base = path
+    return (
+        base.with_name(base.name + ".meta.json"),
+        base.with_name(base.name + ".meta.txt"),
+        base.with_name(base.name + ".chat_template.jinja"),
+    )
+
+
+def write_meta(path: Path, meta: dict) -> None:
+    json_path, txt_path, jinja_path = _meta_paths(path)
+    json_path.parent.mkdir(parents=True, exist_ok=True)
+    meta = dict(meta)
+    meta["meta_version"] = META_VERSION
+    json_path.write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    lines = [f"nanollm_meta_v{META_VERSION}"]
+    for key in (
+        "source", "model_id", "arch", "chat_family", "tokenizer_backend",
+        "add_bos", "add_dummy_prefix", "vocab_size", "bos_token_id", "eos_token_id",
+        "unk_token_id", "pad_token_id",
+    ):
+        if key in meta and meta[key] is not None:
+            val = meta[key]
+            if isinstance(val, bool):
+                val = 1 if val else 0
+            lines.append(f"{key}={val}")
+    stops = meta.get("stop_token_ids") or []
+    lines.append("stop_token_ids=" + ",".join(str(int(x)) for x in stops))
+    lines.append("has_chat_template=1" if meta.get("chat_template") else "has_chat_template=0")
+    txt_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    if meta.get("chat_template"):
+        jinja_path.write_text(meta["chat_template"], encoding="utf-8")

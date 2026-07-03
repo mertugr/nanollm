@@ -9,6 +9,7 @@ No external ML or math libraries at runtime — tensors, ops, attention, KV cach
 - Phase 1: KV cache, GQA attention, SwiGLU, token decode
 - Phase 2: `.nanollm` weights I/O, tokenizer, sampler, `generate`, CLI
 - Phase 3: small real checkpoints (default: Karpathy `stories15M`), SentencePiece `▁` + score BPE, export tools
+- Phase 3.1: strong Hugging Face export/parity path, chat families, multi-stop tokens, `encode`/`dump-logits`
 
 ## Build
 
@@ -62,6 +63,36 @@ Optional HF export (larger installs):
 python3 tools/export_checkpoint.py --hf <model_id> \
   --model-out model.nanollm --tokenizer-out model.nllmtok
 ```
+
+
+## Strong Hugging Face path (Phase 3.1)
+
+Runtime stays dependency-free. HF stacks are **export/parity dev tools** only.
+
+```bash
+pip install -r tools/requirements-export.txt
+
+# Export any LlamaForCausalLM repo (tiny CI model shown)
+python3 tools/export_checkpoint.py --hf hf-internal-testing/tiny-random-LlamaForCausalLM   --model-out models/hf-tiny/model.nanollm   --tokenizer-out models/hf-tiny/model.nllmtok
+
+# Strict encode + last-token logit parity vs transformers
+python3 tools/hf_parity.py --hf hf-internal-testing/tiny-random-LlamaForCausalLM   --model models/hf-tiny/model.nanollm   --tokenizer models/hf-tiny/model.nllmtok   --bin ./build/nanollm
+
+# Chat using exported family from model.meta.txt
+./build/nanollm chat --model models/hf-tiny/model.nanollm   --tokenizer models/hf-tiny/model.nllmtok   --meta models/hf-tiny/model.meta.txt   --system "You are helpful." --user "Hi" --temperature 0
+
+# Or render the exact HF jinja chat template to a prompt file
+python3 tools/hf_render_chat.py --hf <model_id> --messages-json msgs.json --out prompt.txt
+./build/nanollm generate --model ... --tokenizer ... --prompt-file prompt.txt --no-bos --meta ...
+```
+
+Sidecars written next to the model:
+- `*.meta.json` full metadata
+- `*.meta.txt` C++-readable defaults (`stop_token_ids`, `chat_family`, `add_bos`)
+- `*.chat_template.jinja` original HF template when present
+
+Supported `chat_family` values in C++: `raw`, `llama3`, `tinyllama`, `chatml`.
+For arbitrary HF jinja templates use `hf_render_chat.py`.
 
 ## Notes
 
