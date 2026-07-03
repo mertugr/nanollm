@@ -1,0 +1,50 @@
+cmake_minimum_required(VERSION 3.16)
+project(nanollm VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+option(NANOLLM_BUILD_TESTS "Build nanollm unit tests" ON)
+
+add_library(nanollm
+    src/tensor.cpp
+    src/ops.cpp
+)
+add_library(nanollm::nanollm ALIAS nanollm)
+
+target_include_directories(nanollm
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>
+)
+
+if(MSVC)
+    target_compile_options(nanollm PRIVATE /W4 /permissive-)
+else()
+    target_compile_options(nanollm PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
+endif()
+
+include(CheckCXXCompilerFlag)
+check_cxx_compiler_flag("-march=native" NANOLLM_HAS_MARCH_NATIVE)
+if(NANOLLM_HAS_MARCH_NATIVE)
+    target_compile_options(nanollm PRIVATE $<$<CONFIG:Release>:-O3 -march=native>)
+else()
+    target_compile_options(nanollm PRIVATE $<$<CONFIG:Release>:-O3>)
+endif()
+
+if(NANOLLM_BUILD_TESTS)
+    enable_testing()
+    add_executable(nanollm_tests
+        tests/test_main.cpp
+        tests/test_tensor.cpp
+        tests/test_ops.cpp
+    )
+    target_link_libraries(nanollm_tests PRIVATE nanollm)
+    target_include_directories(nanollm_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    if(NOT MSVC)
+        target_compile_options(nanollm_tests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    add_test(NAME nanollm_tests COMMAND nanollm_tests)
+endif()
