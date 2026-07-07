@@ -10,24 +10,27 @@ namespace nanollm {
 
 inline constexpr char kModelMagic[4] = {'N', 'L', 'L', 'M'};
 // v2: rope_layout
-// v3: weight_format after rope_layout (0=f32, 1=int8 per-column linears)
+// v3: weight_format after rope_layout (0=f32, 1=int8 per-column, 2=int4 grouped)
 inline constexpr std::uint32_t kModelFormatVersion = 3;
 
 enum class WeightFormat : std::uint8_t {
     F32 = 0,
     Int8PerColumn = 1,
+    Int4Grouped = 2,
 };
 
 struct ModelFile {
     ModelConfig config;
     WeightFormat weight_format = WeightFormat::F32;
-    ModelWeights weights;           // valid when weight_format == F32
-    QuantModelWeights qweights;     // valid when weight_format == Int8PerColumn
+    ModelWeights weights;
+    QuantModelWeights qweights;
+    Quant4ModelWeights q4weights;
     std::uint32_t format_version = kModelFormatVersion;
 };
 
 void save_model(const std::string& path, const ModelConfig& config, const ModelWeights& weights);
 void save_model_int8(const std::string& path, const ModelConfig& config, const QuantModelWeights& qweights);
+void save_model_int4(const std::string& path, const ModelConfig& config, const Quant4ModelWeights& q4weights);
 ModelFile load_model(const std::string& path);
 
 }  // namespace nanollm

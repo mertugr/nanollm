@@ -11,10 +11,6 @@ namespace nanollm {
 // Symmetric per-output-column int8 matrix for y = x @ W.
 // W is stored [in_features=K, out_features=N] (same layout as Tensor linears).
 // W_f32[k, n] ≈ q[k * N + n] * scale[n], with q in [-127, 127].
-//
-// Rationale: one scale per output channel keeps dequant cheap for row-vector
-// matmul (scale after the int8 accumulation) and tracks weight dynamic range
-// well enough for small Llama decode.
 struct QuantMatrix {
     index_t rows = 0;  // K = in_features
     index_t cols = 0;  // N = out_features
@@ -29,21 +25,57 @@ struct QuantMatrix {
     void validate() const;
 };
 
-// Quantize a contiguous f32 matrix [K, N] with symmetric per-column scales.
+// Group-wise symmetric int4 matrix (Q4_0-style).
+// W[k,n] ≈ q[k,n] * scale[g,n] where g = k / group_size, q ∈ [-8, 7].
+// Packed storage: for each row k, pairs of output columns as nibbles (low nibble = even n).
+// packed size = rows * ceil_cols_bytes, scale size = num_groups * cols (layout scale[g*cols+n]).
+inline constexpr index_t kDefaultInt4GroupSize = 32;
+
+struct QuantMatrix4 {
+    index_t rows = 0;
+    index_t cols = 0;
+    index_t group_size = kDefaultInt4GroupSize;
+    std::vector<std::uint8_t> packed;
+    std::vector<f32> scale;
+
+    bool empty() const { return rows == 0 || cols == 0; }
+    index_t in_features() const { return rows; }
+    index_t out_features() const { return cols; }
+    index_t num_groups() const {
+        if (rows <= 0 || group_size <= 0) return 0;
+        return (rows + group_size - 1) / group_size;
+    }
+    // Bytes per K-row of packed nibbles (ceil(cols/2)).
+    index_t packed_row_bytes() const { return (cols + 1) / 2; }
+
+    void validate() const;
+};
+
 QuantMatrix quantize_matrix_per_column(const Tensor& w_f32);
-
-// Reconstruct f32 weights (for tests / debugging).
 Tensor dequantize_matrix(const QuantMatrix& qm);
-
-// Max abs |W - dequant(quant(W))| over all elements.
 f32 quant_reconstruction_error(const Tensor& w_f32, const QuantMatrix& qm);
 
-// y = x @ W_q where x is [M, K] f32, W_q is [K, N] int8+scales, y is [M, N] f32.
-// Uses f32 accumulation: y[m,n] = scale[n] * sum_k x[m,k] * q[k,n].
 void matmul_f32_i8(const Tensor& a, const QuantMatrix& b, Tensor& out);
 Tensor matmul_f32_i8(const Tensor& a, const QuantMatrix& b);
-
-// Linear: out[N] = x[K] @ W[K,N] (quantized W).
 void linear_i8(const Tensor& x_vec, const QuantMatrix& weight, Tensor& out_vec);
+
+// int4 group-wise API
+QuantMatrix4 quantize_matrix_int4(const Tensor& w_f32, index_t group_size = kDefaultInt4GroupSize);
+Tensor dequantize_matrix4(const QuantMatrix4& qm);
+f32 quant4_reconstruction_error(const Tensor& w_f32, const QuantMatrix4& qm);
+
+void matmul_f32_i4(const Tensor& a, const QuantMatrix4& b, Tensor& out);
+Tensor matmul_f32_i4(const Tensor& a, const QuantMatrix4& b);
+void linear_i4(const Tensor& x_vec, const QuantMatrix4& weight, Tensor& out_vec);
+
+// Nibble helpers (public for tests).
+inline std::int8_t i4_from_nibble(std::uint8_t nibble) {
+    nibble &= 0x0Fu;
+    return nibble >= 8 ? static_cast<std::int8_t>(static_cast<int>(nibble) - 16)
+                       : static_cast<std::int8_t>(nibble);
+}
+inline std::uint8_t i4_to_nibble(std::int8_t v) {
+    return static_cast<std::uint8_t>(v) & 0x0Fu;
+}
 
 }  // namespace nanollm

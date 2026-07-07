@@ -307,4 +307,219 @@ void linear_i8(const Tensor& x_vec, const QuantMatrix& weight, Tensor& out_vec) 
     matmul_f32_i8(x_row, weight, out_row);
 }
 
+// ---------------- int4 group-wise ----------------
+
+namespace {
+
+constexpr f32 kI4AbsMax = 8.0f;  // q ∈ [-8, 7]; scale = max_abs / 8
+
+void gemv_f32_i4(const f32* x, const QuantMatrix4& b, f32* y) {
+    const index_t K = b.rows;
+    const index_t N = b.cols;
+    const index_t gs = b.group_size;
+    const index_t row_bytes = b.packed_row_bytes();
+    const std::uint8_t* packed = b.packed.data();
+    const f32* scale = b.scale.data();
+
+    std::memset(y, 0, static_cast<std::size_t>(N) * sizeof(f32));
+
+    for (index_t k = 0; k < K; ++k) {
+        const f32 xk = x[k];
+        const index_t g = k / gs;
+        const f32* scale_row = scale + g * N;
+        const std::uint8_t* prow = packed + k * row_bytes;
+        index_t n = 0;
+        for (; n + 1 < N; n += 2) {
+            const std::uint8_t byte = prow[n / 2];
+            const std::int8_t q0 = i4_from_nibble(byte);
+            const std::int8_t q1 = i4_from_nibble(byte >> 4);
+            y[n] += scale_row[n] * xk * static_cast<f32>(q0);
+            y[n + 1] += scale_row[n + 1] * xk * static_cast<f32>(q1);
+        }
+        if (n < N) {
+            const std::uint8_t byte = prow[n / 2];
+            const std::int8_t q0 = i4_from_nibble(byte);
+            y[n] += scale_row[n] * xk * static_cast<f32>(q0);
+        }
+    }
+}
+
+}  // namespace
+
+void QuantMatrix4::validate() const {
+    if (rows < 0 || cols < 0) {
+        throw ValueError("QuantMatrix4 dimensions must be non-negative");
+    }
+    if (group_size <= 0) {
+        throw ValueError("QuantMatrix4 group_size must be positive");
+    }
+    if (empty()) {
+        if (!packed.empty() || !scale.empty()) {
+            throw ValueError("empty QuantMatrix4 must not carry payload");
+        }
+        return;
+    }
+    const index_t expect_packed = rows * packed_row_bytes();
+    if (static_cast<index_t>(packed.size()) != expect_packed) {
+        throw ShapeError("QuantMatrix4 packed size mismatch");
+    }
+    if (static_cast<index_t>(scale.size()) != num_groups() * cols) {
+        throw ShapeError("QuantMatrix4 scale size mismatch");
+    }
+    for (f32 s : scale) {
+        if (!(s >= 0.0f) || !std::isfinite(s)) {
+            throw ValueError("QuantMatrix4 scales must be finite and non-negative");
+        }
+    }
+}
+
+QuantMatrix4 quantize_matrix_int4(const Tensor& w_f32, index_t group_size) {
+    require_contiguous_matrix(w_f32, "quantize_matrix_int4 input");
+    if (group_size <= 0) {
+        throw ValueError("int4 group_size must be positive");
+    }
+    const index_t K = w_f32.size(0);
+    const index_t N = w_f32.size(1);
+    QuantMatrix4 qm;
+    qm.rows = K;
+    qm.cols = N;
+    qm.group_size = group_size;
+    const index_t G = qm.num_groups();
+    const index_t row_bytes = qm.packed_row_bytes();
+    qm.packed.assign(static_cast<std::size_t>(K * row_bytes), 0);
+    qm.scale.assign(static_cast<std::size_t>(G * N), 0.0f);
+
+    const f32* w = w_f32.data();
+    // Temporary full q buffer for one column group path — fill scales first, then pack.
+    std::vector<std::int8_t> qfull(static_cast<std::size_t>(K * N), 0);
+
+    for (index_t n = 0; n < N; ++n) {
+        for (index_t g = 0; g < G; ++g) {
+            const index_t k0 = g * group_size;
+            const index_t k1 = std::min(k0 + group_size, K);
+            f32 max_abs = 0.0f;
+            for (index_t k = k0; k < k1; ++k) {
+                max_abs = std::max(max_abs, std::fabs(w[k * N + n]));
+            }
+            const f32 scale = (max_abs == 0.0f) ? 0.0f : (max_abs / kI4AbsMax);
+            qm.scale[static_cast<std::size_t>(g * N + n)] = scale;
+            if (scale == 0.0f) {
+                continue;
+            }
+            const f32 inv = 1.0f / scale;
+            for (index_t k = k0; k < k1; ++k) {
+                f32 r = std::round(w[k * N + n] * inv);
+                if (r > 7.0f) r = 7.0f;
+                if (r < -8.0f) r = -8.0f;
+                qfull[static_cast<std::size_t>(k * N + n)] = static_cast<std::int8_t>(r);
+            }
+        }
+    }
+
+    for (index_t k = 0; k < K; ++k) {
+        std::uint8_t* prow = qm.packed.data() + k * row_bytes;
+        for (index_t n = 0; n < N; n += 2) {
+            const std::int8_t q0 = qfull[static_cast<std::size_t>(k * N + n)];
+            const std::int8_t q1 =
+                (n + 1 < N) ? qfull[static_cast<std::size_t>(k * N + n + 1)] : static_cast<std::int8_t>(0);
+            prow[n / 2] = static_cast<std::uint8_t>(i4_to_nibble(q0) | (i4_to_nibble(q1) << 4));
+        }
+    }
+    qm.validate();
+    return qm;
+}
+
+Tensor dequantize_matrix4(const QuantMatrix4& qm) {
+    qm.validate();
+    Tensor out = Tensor::empty({qm.rows, qm.cols});
+    if (qm.empty()) {
+        return out;
+    }
+    f32* o = out.data();
+    const index_t K = qm.rows;
+    const index_t N = qm.cols;
+    const index_t gs = qm.group_size;
+    const index_t row_bytes = qm.packed_row_bytes();
+    for (index_t k = 0; k < K; ++k) {
+        const index_t g = k / gs;
+        const f32* scale_row = qm.scale.data() + g * N;
+        const std::uint8_t* prow = qm.packed.data() + k * row_bytes;
+        for (index_t n = 0; n < N; n += 2) {
+            const std::uint8_t byte = prow[n / 2];
+            o[k * N + n] = static_cast<f32>(i4_from_nibble(byte)) * scale_row[n];
+            if (n + 1 < N) {
+                o[k * N + n + 1] = static_cast<f32>(i4_from_nibble(byte >> 4)) * scale_row[n + 1];
+            }
+        }
+    }
+    return out;
+}
+
+f32 quant4_reconstruction_error(const Tensor& w_f32, const QuantMatrix4& qm) {
+    require_contiguous_matrix(w_f32, "quant4_reconstruction_error");
+    if (w_f32.size(0) != qm.rows || w_f32.size(1) != qm.cols) {
+        throw ShapeError("quant4_reconstruction_error shape mismatch");
+    }
+    return max_abs_diff(w_f32, dequantize_matrix4(qm));
+}
+
+void matmul_f32_i4(const Tensor& a, const QuantMatrix4& b, Tensor& out) {
+    b.validate();
+    if (a.ndim() != 2) {
+        throw ShapeError("matmul_f32_i4 requires rank-2 activation matrix");
+    }
+    if (a.size(1) != b.rows) {
+        throw ShapeError("matmul_f32_i4 inner dimension mismatch");
+    }
+    const index_t M = a.size(0);
+    const index_t K = b.rows;
+    const index_t N = b.cols;
+    if (out.data() == nullptr || out.shape() != Shape{M, N} || !out.is_contiguous()) {
+        out = Tensor::empty({M, N});
+    }
+    if (M == 0 || N == 0) {
+        return;
+    }
+    if (K == 0) {
+        out.fill(0.0f);
+        return;
+    }
+    const Tensor a_c = a.is_contiguous() ? a : a.contiguous();
+    const f32* A = a_c.data();
+    f32* O = out.data();
+    for (index_t m = 0; m < M; ++m) {
+        gemv_f32_i4(A + m * K, b, O + m * N);
+    }
+}
+
+Tensor matmul_f32_i4(const Tensor& a, const QuantMatrix4& b) {
+    Tensor out;
+    matmul_f32_i4(a, b, out);
+    return out;
+}
+
+void linear_i4(const Tensor& x_vec, const QuantMatrix4& weight, Tensor& out_vec) {
+    weight.validate();
+    if (out_vec.ndim() != 1 || out_vec.size(0) != weight.cols) {
+        throw ShapeError("linear_i4 output must have shape [" + std::to_string(weight.cols) + "]");
+    }
+    if (!out_vec.is_contiguous()) {
+        throw ValueError("linear_i4 output must be contiguous");
+    }
+    Tensor x_row;
+    if (x_vec.ndim() == 1) {
+        if (x_vec.size(0) != weight.rows) {
+            throw ShapeError("linear_i4 input dim mismatch");
+        }
+        x_row = (x_vec.is_contiguous() ? x_vec : x_vec.contiguous()).view({1, weight.rows});
+    } else if (x_vec.ndim() == 2 && x_vec.size(0) == 1 && x_vec.size(1) == weight.rows) {
+        x_row = x_vec.is_contiguous() ? x_vec : x_vec.contiguous();
+    } else {
+        throw ShapeError("linear_i4 expects vector [K] or [1,K]");
+    }
+    Tensor out_row = out_vec.view({1, weight.cols});
+    matmul_f32_i4(x_row, weight, out_row);
+}
+
 }  // namespace nanollm
+

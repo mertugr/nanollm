@@ -25,7 +25,7 @@ void print_usage(const char* argv0) {
         << "  " << argv0 << " encode --tokenizer <file> --prompt <text> [--no-bos]\n"
         << "  " << argv0 << " dump-logits --model <file> --tokenizer <file> --prompt <text> --out <file> [--no-bos]\n"
         << "  " << argv0 << " write-synthetic --model-out <file> --tokenizer-out <file> [options]\n"
-        << "  " << argv0 << " quantize --model-in <f32.nanollm> --model-out <i8.nanollm>\n"
+        << "  " << argv0 << " quantize --model-in <f32.nanollm> --model-out <q.nanollm> [--bits 8|4] [--group-size 32]\n"
         << "\nHF options:\n"
         << "  --meta <file.meta.txt>   load stop ids / add_bos / chat_family defaults\n"
         << "  --chat-family <name>     raw|llama3|tinyllama|chatml\n"
@@ -91,6 +91,9 @@ std::vector<nanollm::index_t> parse_stop_ids(const std::string& s) {
 nanollm::LlamaModel make_model_from_file(nanollm::ModelFile file) {
     if (file.weight_format == nanollm::WeightFormat::Int8PerColumn) {
         return nanollm::LlamaModel(std::move(file.config), std::move(file.qweights));
+    }
+    if (file.weight_format == nanollm::WeightFormat::Int4Grouped) {
+        return nanollm::LlamaModel(std::move(file.config), std::move(file.q4weights));
     }
     return nanollm::LlamaModel(std::move(file.config), std::move(file.weights));
 }
@@ -264,44 +267,67 @@ int cmd_write_synthetic(int argc, char** argv) {
 int cmd_quantize(int argc, char** argv) {
     const std::string model_in = require_arg(argc, argv, "--model-in");
     const std::string model_out = require_arg(argc, argv, "--model-out");
+    const long long bits = get_ll(argc, argv, "--bits", 8);
+    const long long group_size = get_ll(argc, argv, "--group-size", nanollm::kDefaultInt4GroupSize);
     auto file = nanollm::load_model(model_in);
     if (file.weight_format != nanollm::WeightFormat::F32) {
-        throw std::runtime_error("input model is already non-f32; only f32 -> int8 supported");
+        throw std::runtime_error("input model is already non-f32; only f32 -> int8/int4 supported");
     }
-    // Materialize tied head into explicit matrix before quantizing.
     nanollm::ModelConfig cfg = file.config;
     nanollm::ModelWeights weights = std::move(file.weights);
     if (cfg.tie_embeddings) {
         cfg.tie_embeddings = false;
     }
-    auto qweights = nanollm::quantize_model_weights(weights);
-    qweights.validate(cfg);
-    nanollm::save_model_int8(model_out, cfg, qweights);
 
-    // Report crude size reduction estimate from linear tensors only.
     std::uint64_t f32_bytes = 0;
-    std::uint64_t i8_bytes = 0;
     auto add_f32 = [&](const nanollm::Tensor& t) {
         f32_bytes += static_cast<std::uint64_t>(t.numel()) * sizeof(float);
-    };
-    auto add_q = [&](const nanollm::QuantMatrix& q) {
-        i8_bytes += static_cast<std::uint64_t>(q.numel()) * sizeof(std::int8_t);
-        i8_bytes += static_cast<std::uint64_t>(q.cols) * sizeof(float);
     };
     for (const auto& L : weights.layers) {
         add_f32(L.wq); add_f32(L.wk); add_f32(L.wv); add_f32(L.wo);
         add_f32(L.w_gate); add_f32(L.w_up); add_f32(L.w_down);
     }
     add_f32(weights.lm_head);
-    for (const auto& L : qweights.layers) {
-        add_q(L.wq); add_q(L.wk); add_q(L.wv); add_q(L.wo);
-        add_q(L.w_gate); add_q(L.w_up); add_q(L.w_down);
+
+    if (bits == 8) {
+        auto qweights = nanollm::quantize_model_weights(weights);
+        qweights.validate(cfg);
+        nanollm::save_model_int8(model_out, cfg, qweights);
+        std::uint64_t q_bytes = 0;
+        auto add_q = [&](const nanollm::QuantMatrix& q) {
+            q_bytes += static_cast<std::uint64_t>(q.numel()) * sizeof(std::int8_t);
+            q_bytes += static_cast<std::uint64_t>(q.cols) * sizeof(float);
+        };
+        for (const auto& L : qweights.layers) {
+            add_q(L.wq); add_q(L.wk); add_q(L.wv); add_q(L.wo);
+            add_q(L.w_gate); add_q(L.w_up); add_q(L.w_down);
+        }
+        add_q(qweights.lm_head);
+        std::cerr << "quantized int8 " << model_in << " -> " << model_out
+                  << " (linear f32_bytes=" << f32_bytes << " q_payload_bytes=" << q_bytes
+                  << " ratio=" << (static_cast<double>(q_bytes) / static_cast<double>(f32_bytes)) << ")\n";
+        return 0;
     }
-    add_q(qweights.lm_head);
-    std::cerr << "quantized " << model_in << " -> " << model_out
-              << " (linear f32_bytes=" << f32_bytes << " i8_payload_bytes=" << i8_bytes
-              << " ratio=" << (static_cast<double>(i8_bytes) / static_cast<double>(f32_bytes)) << ")\n";
-    return 0;
+    if (bits == 4) {
+        auto q4 = nanollm::quantize_model_weights_int4(weights, static_cast<nanollm::index_t>(group_size));
+        q4.validate(cfg);
+        nanollm::save_model_int4(model_out, cfg, q4);
+        std::uint64_t q_bytes = 0;
+        auto add_q4 = [&](const nanollm::QuantMatrix4& q) {
+            q_bytes += static_cast<std::uint64_t>(q.packed.size());
+            q_bytes += static_cast<std::uint64_t>(q.scale.size()) * sizeof(float);
+        };
+        for (const auto& L : q4.layers) {
+            add_q4(L.wq); add_q4(L.wk); add_q4(L.wv); add_q4(L.wo);
+            add_q4(L.w_gate); add_q4(L.w_up); add_q4(L.w_down);
+        }
+        add_q4(q4.lm_head);
+        std::cerr << "quantized int4 group_size=" << group_size << " " << model_in << " -> " << model_out
+                  << " (linear f32_bytes=" << f32_bytes << " q_payload_bytes=" << q_bytes
+                  << " ratio=" << (static_cast<double>(q_bytes) / static_cast<double>(f32_bytes)) << ")\n";
+        return 0;
+    }
+    throw std::runtime_error("--bits must be 8 or 4");
 }
 
 }  // namespace

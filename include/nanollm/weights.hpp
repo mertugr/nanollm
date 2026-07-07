@@ -58,18 +58,42 @@ struct QuantModelWeights {
     void validate(const ModelConfig& config) const;
 };
 
+// int4 group-wise linears; norms + embeddings f32.
+struct Quant4LayerWeights {
+    Tensor attn_norm;
+    QuantMatrix4 wq;
+    QuantMatrix4 wk;
+    QuantMatrix4 wv;
+    QuantMatrix4 wo;
+    Tensor ffn_norm;
+    QuantMatrix4 w_gate;
+    QuantMatrix4 w_up;
+    QuantMatrix4 w_down;
+
+    void validate(const ModelConfig& config) const;
+};
+
+struct Quant4ModelWeights {
+    Tensor tok_embeddings;
+    std::vector<Quant4LayerWeights> layers;
+    Tensor final_norm;
+    QuantMatrix4 lm_head;
+    index_t group_size = kDefaultInt4GroupSize;
+
+    void validate(const ModelConfig& config) const;
+};
+
 void validate_model_config(const ModelConfig& config);
 
-// Fill contiguous tensor with deterministic values in (-scale, scale).
 void fill_synthetic(Tensor& tensor, std::uint32_t seed, f32 scale = 0.02f);
 
-// Build a full set of deterministic synthetic weights for tests and bring-up.
 ModelWeights make_synthetic_weights(const ModelConfig& config, std::uint32_t seed = 0xC0FFEE);
 
-// Quantize all linear matrices (embeddings/norms remain f32).
 QuantModelWeights quantize_model_weights(const ModelWeights& weights);
-
-// Dequantize all linears back to f32 ModelWeights (parity tests).
 ModelWeights dequantize_model_weights(const QuantModelWeights& qweights, const ModelConfig& config);
+
+Quant4ModelWeights quantize_model_weights_int4(const ModelWeights& weights,
+                                               index_t group_size = kDefaultInt4GroupSize);
+ModelWeights dequantize_model_weights_int4(const Quant4ModelWeights& qweights, const ModelConfig& config);
 
 }  // namespace nanollm
