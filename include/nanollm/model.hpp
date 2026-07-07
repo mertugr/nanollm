@@ -41,9 +41,24 @@ void attention_decode(const Tensor& x,
                       ForwardScratch& scratch,
                       Tensor& out);
 
+void attention_decode(const Tensor& x,
+                      const QuantLayerWeights& weights,
+                      const ModelConfig& config,
+                      index_t layer,
+                      index_t pos,
+                      KVCache& cache,
+                      ForwardScratch& scratch,
+                      Tensor& out);
+
 // SwiGLU feed-forward with residual: out = x + W_down(silu(x_n W_gate) ⊙ (x_n W_up)).
 void swiglu_ffn(const Tensor& x,
                 const TransformerLayerWeights& weights,
+                const ModelConfig& config,
+                ForwardScratch& scratch,
+                Tensor& out);
+
+void swiglu_ffn(const Tensor& x,
+                const QuantLayerWeights& weights,
                 const ModelConfig& config,
                 ForwardScratch& scratch,
                 Tensor& out);
@@ -58,15 +73,29 @@ void transformer_block_forward(const Tensor& x,
                                ForwardScratch& scratch,
                                Tensor& out);
 
+void transformer_block_forward(const Tensor& x,
+                               const QuantLayerWeights& weights,
+                               const ModelConfig& config,
+                               index_t layer,
+                               index_t pos,
+                               KVCache& cache,
+                               ForwardScratch& scratch,
+                               Tensor& out);
+
 class LlamaModel {
 public:
     LlamaModel(ModelConfig config, ModelWeights weights);
+    LlamaModel(ModelConfig config, QuantModelWeights qweights);
 
     static LlamaModel with_synthetic_weights(ModelConfig config, std::uint32_t seed = 0xC0FFEE);
+    static LlamaModel with_synthetic_int8_weights(ModelConfig config, std::uint32_t seed = 0xC0FFEE);
     static LlamaModel load(const std::string& path);
 
     const ModelConfig& config() const { return config_; }
-    const ModelWeights& weights() const { return weights_; }
+    bool uses_int8_weights() const { return use_int8_; }
+    const ModelWeights& weights() const;
+    const QuantModelWeights& quant_weights() const;
+
     KVCache& cache() { return cache_; }
     const KVCache& cache() const { return cache_; }
     ForwardScratch& scratch() { return scratch_; }
@@ -84,7 +113,9 @@ private:
     void ensure_cache_ready(index_t pos);
 
     ModelConfig config_;
+    bool use_int8_ = false;
     ModelWeights weights_;
+    QuantModelWeights qweights_;
     KVCache cache_;
     ForwardScratch scratch_;
 };

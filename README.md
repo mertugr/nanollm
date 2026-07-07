@@ -10,6 +10,27 @@ No external ML or math libraries at runtime — tensors, ops, attention, KV cach
 - Phase 2: `.nanollm` weights I/O, tokenizer, sampler, `generate`, CLI
 - Phase 3: small real checkpoints (default: Karpathy `stories15M`), SentencePiece `▁` + score BPE, export tools
 - Phase 3.1: strong Hugging Face export/parity path, chat families, multi-stop tokens, `encode`/`dump-logits`
+- Phase 4 (partial): **int8 weight quantization** (per-output-column scales; linears only; norms/embeddings stay f32)
+
+## Int8 quantized weights (Phase 4)
+
+Linear weights (`Wq/Wk/Wv/Wo`, FFN, `lm_head`) can be stored as **symmetric int8 with per-output-column scales**.
+Token embeddings and RMSNorm weights remain **f32** for accuracy. Activations stay f32; matmul accumulates in f32:
+
+`y[n] = scale[n] * sum_k x[k] * q[k,n]`.
+
+```bash
+# from an f32 .nanollm checkpoint
+./build/nanollm quantize --model-in model.nanollm --model-out model.int8.nanollm
+
+# run (same CLI as f32)
+./build/nanollm generate --model model.int8.nanollm --tokenizer model.nllmtok \
+  --prompt "Once upon a time" --max-tokens 64 --temperature 0
+```
+
+On `stories15M`, greedy (`--temperature 0`) text matches the f32 baseline for the standard demo prompt.
+Format: `.nanollm` **v3** with `weight_format=Int8PerColumn`. Re-export/quantize after pulling.
+
 
 ## Build
 

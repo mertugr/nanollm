@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(nanollm VERSION 0.3.1 LANGUAGES CXX)
+project(nanollm VERSION 0.4.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -14,6 +14,7 @@ add_library(nanollm
     src/ops.cpp
     src/kv_cache.cpp
     src/weights.cpp
+    src/quant.cpp
     src/model.cpp
     src/model_io.cpp
     src/tokenizer.cpp
@@ -66,6 +67,7 @@ if(NANOLLM_BUILD_TESTS)
         tests/test_sampler_generate.cpp
         tests/test_meta_chat.cpp
         tests/test_runtime_contracts.cpp
+        tests/test_quant.cpp
     )
     target_link_libraries(nanollm_tests PRIVATE nanollm)
     target_include_directories(nanollm_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)

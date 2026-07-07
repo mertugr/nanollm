@@ -25,6 +25,7 @@ void print_usage(const char* argv0) {
         << "  " << argv0 << " encode --tokenizer <file> --prompt <text> [--no-bos]\n"
         << "  " << argv0 << " dump-logits --model <file> --tokenizer <file> --prompt <text> --out <file> [--no-bos]\n"
         << "  " << argv0 << " write-synthetic --model-out <file> --tokenizer-out <file> [options]\n"
+        << "  " << argv0 << " quantize --model-in <f32.nanollm> --model-out <i8.nanollm>\n"
         << "\nHF options:\n"
         << "  --meta <file.meta.txt>   load stop ids / add_bos / chat_family defaults\n"
         << "  --chat-family <name>     raw|llama3|tinyllama|chatml\n"
@@ -86,6 +87,14 @@ std::vector<nanollm::index_t> parse_stop_ids(const std::string& s) {
     return out;
 }
 
+
+nanollm::LlamaModel make_model_from_file(nanollm::ModelFile file) {
+    if (file.weight_format == nanollm::WeightFormat::Int8PerColumn) {
+        return nanollm::LlamaModel(std::move(file.config), std::move(file.qweights));
+    }
+    return nanollm::LlamaModel(std::move(file.config), std::move(file.weights));
+}
+
 void ensure_vocab(const nanollm::Tokenizer& tokenizer, const nanollm::LlamaModel& model) {
     if (tokenizer.vocab_size() != model.config().vocab_size) {
         throw std::runtime_error("tokenizer vocab_size does not match model vocab_size");
@@ -131,11 +140,12 @@ int cmd_dump_logits(int argc, char** argv) {
     const std::string prompt = require_arg(argc, argv, "--prompt");
     const std::string out_path = require_arg(argc, argv, "--out");
     auto file = nanollm::load_model(model_path);
-    nanollm::LlamaModel model(file.config, std::move(file.weights));
+    const auto format_version = file.format_version;
+    nanollm::LlamaModel model = make_model_from_file(std::move(file));
     nanollm::Tokenizer tokenizer = nanollm::Tokenizer::load(tok_path);
     ensure_vocab(tokenizer, model);
     const auto meta = load_meta_optional(argc, argv, model_path);
-    nanollm::check_artifact_consistency(model.config(), file.format_version, tokenizer,
+    nanollm::check_artifact_consistency(model.config(), format_version, tokenizer,
                                         tokenizer.format_version(), meta);
     const bool add_bos = !has_flag(argc, argv, "--no-bos");
     const auto ids = tokenizer.encode(prompt, add_bos, false);
@@ -158,11 +168,12 @@ int run_generate_prompt(int argc, char** argv, const std::string& prompt) {
     const std::string model_path = require_arg(argc, argv, "--model");
     const std::string tok_path = require_arg(argc, argv, "--tokenizer");
     auto file = nanollm::load_model(model_path);
-    nanollm::LlamaModel model(file.config, std::move(file.weights));
+    const auto format_version = file.format_version;
+    nanollm::LlamaModel model = make_model_from_file(std::move(file));
     nanollm::Tokenizer tokenizer = nanollm::Tokenizer::load(tok_path);
     ensure_vocab(tokenizer, model);
     const auto meta = load_meta_optional(argc, argv, model_path);
-    nanollm::check_artifact_consistency(model.config(), file.format_version, tokenizer,
+    nanollm::check_artifact_consistency(model.config(), format_version, tokenizer,
                                         tokenizer.format_version(), meta);
     const auto runtime = resolve_from_cli(argc, argv, meta, tokenizer);
     nanollm::GenerateConfig cfg;
@@ -249,6 +260,50 @@ int cmd_write_synthetic(int argc, char** argv) {
     return 0;
 }
 
+
+int cmd_quantize(int argc, char** argv) {
+    const std::string model_in = require_arg(argc, argv, "--model-in");
+    const std::string model_out = require_arg(argc, argv, "--model-out");
+    auto file = nanollm::load_model(model_in);
+    if (file.weight_format != nanollm::WeightFormat::F32) {
+        throw std::runtime_error("input model is already non-f32; only f32 -> int8 supported");
+    }
+    // Materialize tied head into explicit matrix before quantizing.
+    nanollm::ModelConfig cfg = file.config;
+    nanollm::ModelWeights weights = std::move(file.weights);
+    if (cfg.tie_embeddings) {
+        cfg.tie_embeddings = false;
+    }
+    auto qweights = nanollm::quantize_model_weights(weights);
+    qweights.validate(cfg);
+    nanollm::save_model_int8(model_out, cfg, qweights);
+
+    // Report crude size reduction estimate from linear tensors only.
+    std::uint64_t f32_bytes = 0;
+    std::uint64_t i8_bytes = 0;
+    auto add_f32 = [&](const nanollm::Tensor& t) {
+        f32_bytes += static_cast<std::uint64_t>(t.numel()) * sizeof(float);
+    };
+    auto add_q = [&](const nanollm::QuantMatrix& q) {
+        i8_bytes += static_cast<std::uint64_t>(q.numel()) * sizeof(std::int8_t);
+        i8_bytes += static_cast<std::uint64_t>(q.cols) * sizeof(float);
+    };
+    for (const auto& L : weights.layers) {
+        add_f32(L.wq); add_f32(L.wk); add_f32(L.wv); add_f32(L.wo);
+        add_f32(L.w_gate); add_f32(L.w_up); add_f32(L.w_down);
+    }
+    add_f32(weights.lm_head);
+    for (const auto& L : qweights.layers) {
+        add_q(L.wq); add_q(L.wk); add_q(L.wv); add_q(L.wo);
+        add_q(L.w_gate); add_q(L.w_up); add_q(L.w_down);
+    }
+    add_q(qweights.lm_head);
+    std::cerr << "quantized " << model_in << " -> " << model_out
+              << " (linear f32_bytes=" << f32_bytes << " i8_payload_bytes=" << i8_bytes
+              << " ratio=" << (static_cast<double>(i8_bytes) / static_cast<double>(f32_bytes)) << ")\n";
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -263,6 +318,7 @@ int main(int argc, char** argv) {
         if (cmd == "encode") return cmd_encode(argc, argv);
         if (cmd == "dump-logits") return cmd_dump_logits(argc, argv);
         if (cmd == "write-synthetic") return cmd_write_synthetic(argc, argv);
+        if (cmd == "quantize") return cmd_quantize(argc, argv);
         print_usage(argv[0]);
         return 2;
     } catch (const std::exception& ex) {
