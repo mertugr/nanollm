@@ -10,7 +10,7 @@ from typing import BinaryIO, Iterable
 import numpy as np
 
 NLLM_MAGIC = b"NLLM"
-NLLM_VERSION = 2
+NLLM_VERSION = 4
 NTOK_MAGIC = b"NTOK"
 NTOK_VERSION = 4
 MAX_DIMS = 4
@@ -62,6 +62,8 @@ def write_model(
     final_norm: np.ndarray,
     lm_head: np.ndarray | None,
     rope_layout: int = 0,  # 0=interleaved, 1=half (HF)
+    weight_format: int = 0,  # 0=f32
+    has_qkv_bias: bool = False,
 ) -> None:
     if tok_embeddings.shape != (vocab_size, dim):
         raise ValueError(
@@ -93,12 +95,16 @@ def write_model(
             )
         )
         out.write(struct.pack("<B", int(rope_layout) & 0xFF))
+        out.write(struct.pack("<B", int(weight_format) & 0xFF))
+        out.write(struct.pack("<B", 1 if has_qkv_bias else 0))
         write_tensor(out, tok_embeddings)
         for layer in layers:
-            for key in (
-                "attn_norm", "wq", "wk", "wv", "wo",
-                "ffn_norm", "w_gate", "w_up", "w_down",
-            ):
+            for key in ("attn_norm", "wq", "wk", "wv"):
+                write_tensor(out, layer[key])
+            if has_qkv_bias:
+                for key in ("bq", "bk", "bv"):
+                    write_tensor(out, layer[key])
+            for key in ("wo", "ffn_norm", "w_gate", "w_up", "w_down"):
                 write_tensor(out, layer[key])
         write_tensor(out, final_norm)
         if tie_embeddings:

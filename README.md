@@ -10,7 +10,7 @@ No external ML or math libraries at runtime — tensors, ops, attention, KV cach
 - Phase 2: `.nanollm` weights I/O, tokenizer, sampler, `generate`, CLI
 - Phase 3: small real checkpoints (default: Karpathy `stories15M`), SentencePiece `▁` + score BPE, export tools
 - Phase 3.1: strong Hugging Face export/parity path, chat families, multi-stop tokens, `encode`/`dump-logits`
-- Phase 4: **int8** (per-column) and **int4** (group-wise, default gs=32) weight quantization; linears only; norms/embeddings stay f32
+- Phase 4: **int8** / **int4** weight quantization; **Qwen2ForCausalLM** (0.5B-Instruct) with QKV bias + HF parity path
 
 ## Int8 quantized weights (Phase 4)
 
@@ -33,6 +33,34 @@ Token embeddings and RMSNorm weights remain **f32** for accuracy. Activations st
 
 On `stories15M`, greedy (`--temperature 0`) text matches the f32 baseline for the standard demo prompt.
 Format: `.nanollm` **v3** with `weight_format=Int8PerColumn`. Re-export/quantize after pulling.
+
+
+## Qwen2-0.5B-Instruct
+
+Supported architecture: **`Qwen2ForCausalLM`** (with **QKV attention bias**, half-RoPE, GPT-2-style byte BPE tokenizer).
+
+```bash
+# export (needs tools/requirements-export.txt)
+./tools/export_qwen2_05b.sh models/qwen2-0.5b-instruct
+
+# strict encode + last-token logit parity vs Hugging Face
+python3 tools/hf_parity.py --hf Qwen/Qwen2-0.5B-Instruct \
+  --model models/qwen2-0.5b-instruct/model.nanollm \
+  --tokenizer models/qwen2-0.5b-instruct/model.nllmtok \
+  --bin ./build/nanollm
+
+# instruct chat (use HF jinja — model has a default system prompt)
+python3 tools/hf_render_chat.py --meta models/qwen2-0.5b-instruct/model.meta.json \
+  --user "Explain what a tensor is in one sentence." \
+  | ./build/nanollm generate --model models/qwen2-0.5b-instruct/model.nanollm \
+      --tokenizer models/qwen2-0.5b-instruct/model.nllmtok --prompt-file - \
+      --max-tokens 128 --temperature 0.7
+```
+
+Notes:
+- Export writes `.nanollm` **v4** with `has_qkv_bias=1` (Qwen2 q/k/v biases; `o_proj` has no bias).
+- `rope_theta` is read from `rope_scaling` (1e6 for Qwen2-0.5B).
+- Prefer `hf_render_chat.py` over approximate C++ `chatml` (HF template injects the default system message).
 
 
 ## Build

@@ -48,6 +48,17 @@ def main() -> None:
     if not args.bin.is_file():
         raise SystemExit(f"nanollm binary not found: {args.bin}")
 
+    # Prefer sidecar policy: if meta says add_bos=0, do not prefix BOS (Qwen2 etc.).
+    meta_txt = args.model.with_name(args.model.name.replace(".nanollm", "") + ".meta.txt")
+    if not meta_txt.is_file():
+        meta_txt = Path(str(args.model).replace(".nanollm", ".meta.txt"))
+    if meta_txt.is_file() and not args.no_bos:
+        for line in meta_txt.read_text(encoding="utf-8").splitlines():
+            if line.startswith("add_bos="):
+                if line.split("=", 1)[1].strip() in ("0", "false", "False"):
+                    args.no_bos = True
+                break
+
     tokenizer = AutoTokenizer.from_pretrained(
         args.hf, revision=args.revision, trust_remote_code=args.trust_remote_code, use_fast=True
     )

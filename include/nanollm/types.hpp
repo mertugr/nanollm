@@ -182,6 +182,8 @@ struct ModelConfig {
     index_t unk_token_id = 0;
     bool tie_embeddings = false;
     RopeLayout rope_layout = RopeLayout::Interleaved;
+    // Qwen2 etc.: bias on q/k/v projections (not o_proj).
+    bool has_qkv_bias = false;
 
     index_t head_dim() const {
         if (n_heads <= 0) {

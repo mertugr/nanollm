@@ -84,6 +84,7 @@ void write_config(std::ostream& out, const ModelConfig& config, WeightFormat wei
     write_pod<std::uint8_t>(out, config.tie_embeddings ? 1 : 0);
     write_pod<std::uint8_t>(out, static_cast<std::uint8_t>(config.rope_layout));
     write_pod<std::uint8_t>(out, static_cast<std::uint8_t>(weight_format));
+    write_pod<std::uint8_t>(out, config.has_qkv_bias ? 1 : 0);
 }
 
 void write_quant_matrix(std::ostream& out, const QuantMatrix& qm) {
@@ -191,6 +192,11 @@ ConfigHeader read_config_fields(std::istream& in, std::uint32_t version) {
     } else {
         hdr.weight_format = WeightFormat::F32;
     }
+    if (version >= 4) {
+        config.has_qkv_bias = read_pod<std::uint8_t>(in) != 0;
+    } else {
+        config.has_qkv_bias = false;
+    }
     validate_model_config(config);
     return hdr;
 }
@@ -215,6 +221,11 @@ void save_model(const std::string& path, const ModelConfig& config, const ModelW
         write_tensor(out, layer.wq);
         write_tensor(out, layer.wk);
         write_tensor(out, layer.wv);
+        if (config.has_qkv_bias) {
+            write_tensor(out, layer.bq);
+            write_tensor(out, layer.bk);
+            write_tensor(out, layer.bv);
+        }
         write_tensor(out, layer.wo);
         write_tensor(out, layer.ffn_norm);
         write_tensor(out, layer.w_gate);
@@ -252,6 +263,11 @@ void save_model_int8(const std::string& path, const ModelConfig& config, const Q
         write_quant_matrix(out, layer.wq);
         write_quant_matrix(out, layer.wk);
         write_quant_matrix(out, layer.wv);
+        if (config.has_qkv_bias) {
+            write_tensor(out, layer.bq);
+            write_tensor(out, layer.bk);
+            write_tensor(out, layer.bv);
+        }
         write_quant_matrix(out, layer.wo);
         write_tensor(out, layer.ffn_norm);
         write_quant_matrix(out, layer.w_gate);
@@ -285,6 +301,11 @@ void save_model_int4(const std::string& path, const ModelConfig& config, const Q
         write_quant_matrix4(out, layer.wq);
         write_quant_matrix4(out, layer.wk);
         write_quant_matrix4(out, layer.wv);
+        if (config.has_qkv_bias) {
+            write_tensor(out, layer.bq);
+            write_tensor(out, layer.bk);
+            write_tensor(out, layer.bv);
+        }
         write_quant_matrix4(out, layer.wo);
         write_tensor(out, layer.ffn_norm);
         write_quant_matrix4(out, layer.w_gate);
@@ -325,6 +346,11 @@ ModelFile load_model(const std::string& path) {
             layer.wq = read_quant_matrix(in);
             layer.wk = read_quant_matrix(in);
             layer.wv = read_quant_matrix(in);
+            if (file.config.has_qkv_bias) {
+                layer.bq = read_tensor(in);
+                layer.bk = read_tensor(in);
+                layer.bv = read_tensor(in);
+            }
             layer.wo = read_quant_matrix(in);
             layer.ffn_norm = read_tensor(in);
             layer.w_gate = read_quant_matrix(in);
@@ -350,6 +376,11 @@ ModelFile load_model(const std::string& path) {
             layer.wq = read_quant_matrix4(in);
             layer.wk = read_quant_matrix4(in);
             layer.wv = read_quant_matrix4(in);
+            if (file.config.has_qkv_bias) {
+                layer.bq = read_tensor(in);
+                layer.bk = read_tensor(in);
+                layer.bv = read_tensor(in);
+            }
             layer.wo = read_quant_matrix4(in);
             layer.ffn_norm = read_tensor(in);
             layer.w_gate = read_quant_matrix4(in);
@@ -375,6 +406,11 @@ ModelFile load_model(const std::string& path) {
         layer.wq = read_tensor(in);
         layer.wk = read_tensor(in);
         layer.wv = read_tensor(in);
+        if (file.config.has_qkv_bias) {
+            layer.bq = read_tensor(in);
+            layer.bk = read_tensor(in);
+            layer.bv = read_tensor(in);
+        }
         layer.wo = read_tensor(in);
         layer.ffn_norm = read_tensor(in);
         layer.w_gate = read_tensor(in);

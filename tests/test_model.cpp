@@ -250,3 +250,33 @@ NANOLLM_TEST(model_full_block_matches_attention_plus_ffn_reference) {
     Tensor ref = ffn_ref(attn, layer, cfg);
     EXPECT_NEAR(max_abs_diff(out, ref), 0.0f, 2e-5f);
 }
+
+NANOLLM_TEST(model_qkv_bias_changes_logits_vs_zero_bias) {
+    ModelConfig cfg = tiny_config(1);
+    cfg.has_qkv_bias = false;
+    ModelWeights w = make_synthetic_weights(cfg, 11);
+    // Attach non-zero biases and enable the flag.
+    const index_t q_dim = cfg.n_heads * cfg.head_dim();
+    const index_t kv_dim = cfg.n_kv_heads * cfg.head_dim();
+    for (auto& layer : w.layers) {
+        layer.bq = Tensor::empty({q_dim});
+        layer.bk = Tensor::empty({kv_dim});
+        layer.bv = Tensor::empty({kv_dim});
+        fill_synthetic(layer.bq, 1, 0.1f);
+        fill_synthetic(layer.bk, 2, 0.1f);
+        fill_synthetic(layer.bv, 3, 0.1f);
+    }
+    cfg.has_qkv_bias = true;
+    w.validate(cfg);
+    LlamaModel with_bias(cfg, w);
+
+    ModelConfig cfg0 = tiny_config(1);
+    cfg0.has_qkv_bias = false;
+    ModelWeights w0 = make_synthetic_weights(cfg0, 11);
+    LlamaModel no_bias(cfg0, w0);
+
+    Tensor a = with_bias.forward_token(1, 0);
+    Tensor b = no_bias.forward_token(1, 0);
+    // Same W matrices, different bias application → logits should differ.
+    EXPECT_TRUE(max_abs_diff(a, b) > 1e-4f);
+}

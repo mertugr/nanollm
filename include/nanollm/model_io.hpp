@@ -11,7 +11,8 @@ namespace nanollm {
 inline constexpr char kModelMagic[4] = {'N', 'L', 'L', 'M'};
 // v2: rope_layout
 // v3: weight_format after rope_layout (0=f32, 1=int8 per-column, 2=int4 grouped)
-inline constexpr std::uint32_t kModelFormatVersion = 3;
+// v4: has_qkv_bias after weight_format; optional bq/bk/bv per layer after wv
+inline constexpr std::uint32_t kModelFormatVersion = 4;
 
 enum class WeightFormat : std::uint8_t {
     F32 = 0,
