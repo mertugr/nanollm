@@ -1,13 +1,14 @@
 #include "nanollm/chat.hpp"
+#include "nanollm/cli_args.hpp"
 #include "nanollm/generate.hpp"
 #include "nanollm/meta.hpp"
 #include "nanollm/model.hpp"
 #include "nanollm/model_io.hpp"
+#include "nanollm/runtime.hpp"
 #include "nanollm/tokenizer.hpp"
 
 #include <chrono>
 #include <cstdlib>
-#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -29,45 +30,27 @@ void print_usage(const char* argv0) {
         << "  --chat-family <name>     raw|llama3|tinyllama|chatml\n"
         << "  --system <text>          optional system message for chat\n"
         << "  --stop-ids 1,2,3         extra/override stop token ids\n"
+        << "  --allow-approx-chat      allow C++ chatml/llama3 formatters when HF jinja exists\n"
         << "\nExport (Python):\n"
         << "  python3 tools/export_checkpoint.py --hf <model_id> --model-out m.nanollm --tokenizer-out t.nllmtok\n"
-        << "  python3 tools/hf_parity.py --hf <model_id> --model m.nanollm --tokenizer t.nllmtok --bin ./build/nanollm\n";
+        << "  python3 tools/hf_parity.py --hf <model_id> --model m.nanollm --tokenizer t.nllmtok --bin ./build/nanollm\n"
+        << "  python3 tools/hf_render_chat.py ...  # preferred for instruct models with chat_template\n";
 }
 
-bool has_flag(int argc, char** argv, const char* flag) {
-    for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], flag) == 0) return true;
-    }
-    return false;
-}
-
-std::string require_arg(int argc, char** argv, const char* flag) {
-    for (int i = 1; i + 1 < argc; ++i) {
-        if (std::strcmp(argv[i], flag) == 0) return argv[i + 1];
-    }
-    throw std::runtime_error(std::string("missing required argument ") + flag);
-}
-
-std::string get_arg(int argc, char** argv, const char* flag, const std::string& fallback) {
-    for (int i = 1; i + 1 < argc; ++i) {
-        if (std::strcmp(argv[i], flag) == 0) return argv[i + 1];
-    }
-    return fallback;
-}
-
-long long get_ll(int argc, char** argv, const char* flag, long long fallback) {
-    const std::string s = get_arg(argc, argv, flag, "");
-    return s.empty() ? fallback : std::stoll(s);
-}
-
-float get_f(int argc, char** argv, const char* flag, float fallback) {
-    const std::string s = get_arg(argc, argv, flag, "");
-    return s.empty() ? fallback : std::stof(s);
-}
+using nanollm::get_arg;
+using nanollm::get_f;
+using nanollm::get_ll;
+using nanollm::has_flag;
+using nanollm::require_arg;
 
 std::string read_prompt(int argc, char** argv) {
     const std::string file = get_arg(argc, argv, "--prompt-file", "");
     if (!file.empty()) {
+        if (file == "-") {
+            std::ostringstream ss;
+            ss << std::cin.rdbuf();
+            return ss.str();
+        }
         std::ifstream in(file);
         if (!in) throw std::runtime_error("unable to read --prompt-file");
         std::ostringstream ss;
@@ -103,28 +86,29 @@ std::vector<nanollm::index_t> parse_stop_ids(const std::string& s) {
     return out;
 }
 
-void apply_generate_options(int argc, char** argv, const nanollm::ModelMeta& meta,
-                            const nanollm::Tokenizer& tokenizer, nanollm::GenerateConfig& cfg) {
-    cfg.max_new_tokens = static_cast<nanollm::index_t>(get_ll(argc, argv, "--max-tokens", 32));
-    if (has_flag(argc, argv, "--no-bos")) cfg.add_bos = false;
-    else if (has_flag(argc, argv, "--bos")) cfg.add_bos = true;
-    else cfg.add_bos = meta.add_bos;
-    cfg.sampler.temperature = get_f(argc, argv, "--temperature", 0.8f);
-    cfg.sampler.top_k = static_cast<nanollm::index_t>(get_ll(argc, argv, "--top-k", 0));
-    cfg.sampler.top_p = get_f(argc, argv, "--top-p", 0.95f);
-    cfg.sampler.seed = static_cast<std::uint64_t>(get_ll(argc, argv, "--seed", 42));
-    cfg.stop_token_ids = meta.stop_token_ids;
-    if (cfg.stop_token_ids.empty()) cfg.stop_token_ids.push_back(tokenizer.eos_id());
-    const std::string extra = get_arg(argc, argv, "--stop-ids", "");
-    if (!extra.empty()) {
-        for (auto id : parse_stop_ids(extra)) cfg.stop_token_ids.push_back(id);
-    }
-}
-
 void ensure_vocab(const nanollm::Tokenizer& tokenizer, const nanollm::LlamaModel& model) {
     if (tokenizer.vocab_size() != model.config().vocab_size) {
         throw std::runtime_error("tokenizer vocab_size does not match model vocab_size");
     }
+}
+
+nanollm::RuntimeOptions resolve_from_cli(int argc, char** argv, const nanollm::ModelMeta& meta,
+                                         const nanollm::Tokenizer& tokenizer) {
+    const std::string extra = get_arg(argc, argv, "--stop-ids", "");
+    std::vector<nanollm::index_t> extra_stops;
+    if (!extra.empty()) extra_stops = parse_stop_ids(extra);
+    return nanollm::resolve_runtime(
+        meta, tokenizer, has_flag(argc, argv, "--no-bos"), has_flag(argc, argv, "--bos"),
+        get_arg(argc, argv, "--chat-family", ""), extra_stops,
+        has_flag(argc, argv, "--allow-approx-chat"));
+}
+
+void apply_sampler_cli(int argc, char** argv, nanollm::GenerateConfig& cfg) {
+    cfg.max_new_tokens = static_cast<nanollm::index_t>(get_ll(argc, argv, "--max-tokens", 32));
+    cfg.sampler.temperature = get_f(argc, argv, "--temperature", 0.8f);
+    cfg.sampler.top_k = static_cast<nanollm::index_t>(get_ll(argc, argv, "--top-k", 0));
+    cfg.sampler.top_p = get_f(argc, argv, "--top-p", 0.95f);
+    cfg.sampler.seed = static_cast<std::uint64_t>(get_ll(argc, argv, "--seed", 42));
 }
 
 int cmd_encode(int argc, char** argv) {
@@ -150,6 +134,9 @@ int cmd_dump_logits(int argc, char** argv) {
     nanollm::LlamaModel model(file.config, std::move(file.weights));
     nanollm::Tokenizer tokenizer = nanollm::Tokenizer::load(tok_path);
     ensure_vocab(tokenizer, model);
+    const auto meta = load_meta_optional(argc, argv, model_path);
+    nanollm::check_artifact_consistency(model.config(), file.format_version, tokenizer,
+                                        tokenizer.format_version(), meta);
     const bool add_bos = !has_flag(argc, argv, "--no-bos");
     const auto ids = tokenizer.encode(prompt, add_bos, false);
     if (ids.empty()) throw std::runtime_error("empty prompt tokenization");
@@ -175,8 +162,12 @@ int run_generate_prompt(int argc, char** argv, const std::string& prompt) {
     nanollm::Tokenizer tokenizer = nanollm::Tokenizer::load(tok_path);
     ensure_vocab(tokenizer, model);
     const auto meta = load_meta_optional(argc, argv, model_path);
+    nanollm::check_artifact_consistency(model.config(), file.format_version, tokenizer,
+                                        tokenizer.format_version(), meta);
+    const auto runtime = resolve_from_cli(argc, argv, meta, tokenizer);
     nanollm::GenerateConfig cfg;
-    apply_generate_options(argc, argv, meta, tokenizer, cfg);
+    apply_sampler_cli(argc, argv, cfg);
+    nanollm::apply_runtime_to_generate(runtime, cfg);
 
     const auto t0 = std::chrono::steady_clock::now();
     const auto result = nanollm::generate_text(model, tokenizer, prompt, cfg,
@@ -193,8 +184,9 @@ int run_generate_prompt(int argc, char** argv, const std::string& prompt) {
     if (result.generated_tokens > 0 && secs > 0.0) {
         std::cerr << " tok/s=" << (static_cast<double>(result.generated_tokens) / secs);
     }
-    std::cerr << " chat_family=" << meta.chat_family
+    std::cerr << " chat_family=" << runtime.chat_family
               << " space_marker=" << tokenizer.space_marker()
+              << " backend=" << static_cast<int>(tokenizer.backend())
               << " score_bpe=" << (tokenizer.uses_score_bpe() ? 1 : 0) << "\n";
     return 0;
 }
@@ -206,12 +198,32 @@ int cmd_generate(int argc, char** argv) {
 int cmd_chat(int argc, char** argv) {
     const std::string model_path = require_arg(argc, argv, "--model");
     const auto meta = load_meta_optional(argc, argv, model_path);
+    const bool allow_approx = has_flag(argc, argv, "--allow-approx-chat");
+    const std::string family = get_arg(argc, argv, "--chat-family", "").empty()
+                                   ? meta.chat_family
+                                   : get_arg(argc, argv, "--chat-family", "");
+
+    // C-1: HF chat_template is the source of truth. C++ families are approximations.
+    if (meta.has_chat_template && !allow_approx) {
+        throw std::runtime_error(
+            "this model has an HF chat_template (has_chat_template=1). "
+            "Prefer: python3 tools/hf_render_chat.py --meta <model.meta.json> --user '...' "
+            "then: " + std::string(argv[0]) + " generate --model ... --tokenizer ... --prompt-file rendered.txt. "
+            "To force the C++ approximate formatter anyway, pass --allow-approx-chat "
+            "(quality may be worse; missing default system prompts, etc.).");
+    }
+    if (family == "hf_jinja" && !allow_approx) {
+        throw std::runtime_error(
+            "chat family is hf_jinja; render with tools/hf_render_chat.py or pass --allow-approx-chat "
+            "with an explicit --chat-family chatml|llama3|...");
+    }
+
     const std::string user = require_arg(argc, argv, "--user");
     const std::string system = get_arg(argc, argv, "--system", "");
     std::vector<nanollm::ChatMessage> messages;
     if (!system.empty()) messages.push_back({"system", system});
     messages.push_back({"user", user});
-    const std::string prompt = nanollm::format_chat(meta.chat_family, messages);
+    const std::string prompt = nanollm::format_chat(family, messages);
     return run_generate_prompt(argc, argv, prompt);
 }
 

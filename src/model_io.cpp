@@ -1,4 +1,5 @@
 #include "nanollm/model_io.hpp"
+#include "nanollm/binary_io.hpp"
 
 #include <cstring>
 #include <fstream>
@@ -8,30 +9,21 @@
 namespace nanollm {
 namespace {
 
-void write_bytes(std::ostream& out, const void* data, std::size_t n) {
-    out.write(static_cast<const char*>(data), static_cast<std::streamsize>(n));
-    if (!out) {
-        throw IoError("failed writing model file");
-    }
-}
+constexpr const char* kWhat = "model file";
 
+void write_bytes(std::ostream& out, const void* data, std::size_t n) {
+    binary_io::write_bytes(out, data, n, kWhat);
+}
 template <typename T>
 void write_pod(std::ostream& out, const T& value) {
-    write_bytes(out, &value, sizeof(T));
+    binary_io::write_pod(out, value, kWhat);
 }
-
 void read_bytes(std::istream& in, void* data, std::size_t n) {
-    in.read(static_cast<char*>(data), static_cast<std::streamsize>(n));
-    if (!in || static_cast<std::size_t>(in.gcount()) != n) {
-        throw IoError("failed reading model file");
-    }
+    binary_io::read_bytes(in, data, n, kWhat);
 }
-
 template <typename T>
 T read_pod(std::istream& in) {
-    T value{};
-    read_bytes(in, &value, sizeof(T));
-    return value;
+    return binary_io::read_pod<T>(in, kWhat);
 }
 
 void write_tensor(std::ostream& out, const Tensor& tensor) {
@@ -168,6 +160,7 @@ ModelFile load_model(const std::string& path) {
     }
 
     ModelFile file;
+    file.format_version = version;
     file.config = read_config_fields(in, version);
     file.weights.tok_embeddings = read_tensor(in);
     file.weights.layers.resize(static_cast<std::size_t>(file.config.n_layers));

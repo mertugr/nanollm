@@ -65,6 +65,7 @@ if(NANOLLM_BUILD_TESTS)
         tests/test_model_io.cpp
         tests/test_sampler_generate.cpp
         tests/test_meta_chat.cpp
+        tests/test_runtime_contracts.cpp
     )
     target_link_libraries(nanollm_tests PRIVATE nanollm)
     target_include_directories(nanollm_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)

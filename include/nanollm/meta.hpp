@@ -22,6 +22,8 @@ struct ModelMeta {
     std::vector<index_t> stop_token_ids;
     bool has_chat_template = false;
     std::string chat_template_path;
+    std::string rope_layout;  // "interleaved" | "half" (sidecar policy for C-4)
+    std::vector<index_t> special_token_ids;
 };
 
 // Loads the simple line-oriented sidecar written next to .meta.json as .meta.txt.

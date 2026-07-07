@@ -183,3 +183,49 @@ NANOLLM_TEST(tokenizer_gpt2_byte_encoder_tables) {
     // space
     EXPECT_TRUE(gpt2_byte_encoder(32) == std::string(kSpaceMarkerGpt2));
 }
+
+// --- Contract tests for known bug classes (M-2 / L2C-2) ---
+
+NANOLLM_TEST(tokenizer_score_bpe_prefers_ascii_space_over_gpt2_marker) {
+    // L2C-2: when both " " and Ġ exist, ScoreBpe must use ASCII space (llama2.c).
+    TokenizerData data;
+    data.vocab = {"<unk>", "<s>", "</s>", "a", "b", " ", std::string(kSpaceMarkerGpt2), "ab"};
+    data.scores.assign(data.vocab.size(), -10.0f);
+    data.scores[7] = 1.0f;
+    data.bos_id = 1;
+    data.eos_id = 2;
+    data.unk_id = 0;
+    data.add_dummy_prefix = true;
+    data.backend = TokenizerBackend::ScoreBpe;
+    data.backend_explicit = true;
+    Tokenizer tok = Tokenizer::from_data(std::move(data));
+    EXPECT_TRUE(tok.space_marker() == " ");
+    EXPECT_TRUE(tok.space_marker() != kSpaceMarkerGpt2);
+    const auto ids = tok.encode("a b", /*add_bos=*/true, /*add_eos=*/false);
+    EXPECT_TRUE(!ids.empty());
+    EXPECT_TRUE(ids.front() == tok.bos_id());
+    for (index_t id : ids) {
+        EXPECT_TRUE(tok.token_piece(id) != kSpaceMarkerGpt2);
+    }
+}
+
+NANOLLM_TEST(tokenizer_gpt2_contract_newline_is_not_visible_glyph) {
+    Tokenizer tok = make_tiny_gpt2_byte_test_tokenizer();
+    const auto ids = tok.encode("a\nb", false, false);
+    const std::string decoded = tok.decode(ids, true);
+    EXPECT_TRUE(decoded == "a\nb");
+    EXPECT_TRUE(decoded.find("Ċ") == std::string::npos);
+}
+
+NANOLLM_TEST(tokenizer_v4_roundtrip_preserves_special_set) {
+    Tokenizer tok = make_tiny_test_tokenizer();
+    EXPECT_TRUE(tok.is_special(tok.bos_id()));
+    EXPECT_TRUE(tok.is_special(tok.eos_id()));
+    const auto path = (std::filesystem::temp_directory_path() / "nanollm_tok_v4.nllmtok").string();
+    tok.save(path);
+    Tokenizer loaded = Tokenizer::load(path);
+    EXPECT_TRUE(loaded.format_version() == kTokenizerFormatVersion);
+    EXPECT_TRUE(loaded.is_special(loaded.bos_id()));
+    EXPECT_TRUE(loaded.is_special(loaded.eos_id()));
+    std::filesystem::remove(path);
+}

@@ -74,9 +74,12 @@ std::string format_chat(const std::string& family, const std::vector<ChatMessage
 
     if (family == "hf_jinja") {
         throw ValueError(
-            "chat family hf_jinja requires rendering via tools/hf_render_chat.py; "
-            "pass --prompt with pre-rendered text or use a concrete family "
-            "(llama3|tinyllama|chatml|raw)");
+            "chat family hf_jinja requires rendering via tools/hf_render_chat.py "
+            "(C++ cannot evaluate the HF jinja template). "
+            "Example: python3 tools/hf_render_chat.py --meta model.meta.json "
+            "--user '...' | ./build/nanollm generate --model ... --tokenizer ... --prompt-file - "
+            "or pass a pre-rendered --prompt / --prompt-file. "
+            "Approximate families: llama3|tinyllama|chatml|raw (use --allow-approx-chat for instruct models).");
     }
 
     throw ValueError("unknown chat family: " + family);

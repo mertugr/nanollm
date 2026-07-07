@@ -139,20 +139,80 @@ def _scores_from_sentencepiece(tokenizer, vocab_size: int) -> list[float] | None
     return scores
 
 
-def _detect_space_marker(vocab: list[bytes]) -> str:
-    if "▁".encode("utf-8") in vocab:
-        return "▁"
-    if b" " in vocab:
-        return " "
-    if "Ġ".encode("utf-8") in vocab:
-        return "Ġ"
+def _detect_space_marker(vocab: list[bytes], backend_id: int) -> str:
+    """Space-marker policy must match C++ detect_space_marker (L2C-2)."""
+    has_sp = "▁".encode("utf-8") in vocab
+    has_gpt2 = "Ġ".encode("utf-8") in vocab
+    has_ascii = b" " in vocab
+    if backend_id == BACKEND_GPT2_BYTE_BPE:
+        if has_gpt2:
+            return "Ġ"
+        if has_ascii:
+            return " "
+        if has_sp:
+            return "▁"
+    elif backend_id == BACKEND_SCORE_BPE:
+        if has_ascii:
+            return " "
+        if has_sp:
+            return "▁"
+        if has_gpt2:
+            return "Ġ"
+    else:
+        if has_sp:
+            return "▁"
+        if has_gpt2:
+            return "Ġ"
+        if has_ascii:
+            return " "
     raise ValueError("exported vocab missing space marker (▁/' '/Ġ)")
 
 
-def _infer_add_dummy_prefix(tokenizer, vocab: list[bytes], merges: list, scores: list[float] | None) -> bool:
+def classify_tokenizer_backend(
+    *,
+    tok_class: str,
+    vocab: list[bytes],
+    tok_json: dict | None,
+    scores: list[float] | None,
+) -> tuple[str, int]:
+    """Single ordered classifier for HF tokenizer backends (S-4).
+
+    Returns (backend_name, backend_id). Caller still extracts merges/scores.
+    """
+    piece_set = set(vocab)
+    has_gpt2_space = "Ġ".encode("utf-8") in piece_set
+    has_newline_standin = "Ċ".encode("utf-8") in piece_set
+    has_sp_marker = "▁".encode("utf-8") in piece_set
+    merges_raw = None
+    if tok_json is not None:
+        merges_raw = (tok_json.get("model") or {}).get("merges")
+
+    is_gpt2_byte = False
+    if "gpt2" in tok_class:
+        is_gpt2_byte = True
+    elif has_gpt2_space and has_newline_standin and merges_raw:
+        is_gpt2_byte = True
+
+    if is_gpt2_byte and merges_raw:
+        return "gpt2_byte_bpe", BACKEND_GPT2_BYTE_BPE
+    if merges_raw and not is_gpt2_byte:
+        if has_sp_marker and not has_newline_standin:
+            return "hf_bpe_merges", BACKEND_MERGE_LITERAL
+        if has_gpt2_space and has_newline_standin:
+            return "gpt2_byte_bpe", BACKEND_GPT2_BYTE_BPE
+        return "hf_bpe_merges", BACKEND_MERGE_LITERAL
+    if scores is not None:
+        return "sentencepiece_scores", BACKEND_SCORE_BPE
+    raise SystemExit(
+        "Unable to export a supported tokenizer backend for this model "
+        "(need GPT-2 byte BPE merges, HF BPE merges, or SentencePiece scores)."
+    )
+
+
+def _infer_add_dummy_prefix(tokenizer, vocab: list[bytes], merges: list, scores: list[float] | None, backend_id: int) -> bool:
     if getattr(tokenizer, "add_prefix_space", False):
         return True
-    marker = _detect_space_marker(vocab)
+    marker = _detect_space_marker(vocab, backend_id)
     if marker == "▁":
         return True
     # Probe HF encode vs no-prefix behavior.
@@ -237,10 +297,10 @@ def export_hf(
     rope_theta = resolve_rope_theta(cfg)
     rope_type = resolve_rope_type(cfg)
     if rope_type not in ("default", "none", ""):
-        print(
-            f"warning: rope_type={rope_type!r} is not fully implemented; "
-            f"using default half-split RoPE with theta={rope_theta}",
-            file=sys.stderr,
+        raise SystemExit(
+            f"Unsupported rope_type={rope_type!r}. nanollm currently implements only "
+            f"default half-split RoPE (no YaRN/dynamic/linear scaling types). "
+            f"Refuse to export a silently-wrong checkpoint (C-2)."
         )
     norm_eps = float(getattr(cfg, "rms_norm_eps", 1e-5))
     tie = bool(getattr(cfg, "tie_word_embeddings", False))
@@ -278,56 +338,28 @@ def export_hf(
     tok_json = _load_tokenizer_json(model_id, revision)
     merges: list[tuple[int, int]] = []
     scores: list[float] | None = _scores_from_sentencepiece(tokenizer, vocab_size)
-    backend_name = "unknown"
-    backend_id = BACKEND_MERGE_LITERAL
     tok_class = type(tokenizer).__name__.lower()
-    # GPT-2 byte-level BPE (SmolLM, GPT2Tokenizer, etc.)
-    is_gpt2_byte = (
-        "gpt2" in tok_class
-        or getattr(tokenizer, "is_fast", False)
-        and tok_json is not None
-        and (tok_json.get("model") or {}).get("type", "").lower() == "bpe"
-        and b"\xc4\x8a" in set(vocab)  # Ċ newline stand-in
-        and "Ġ".encode("utf-8") in set(vocab)
+    backend_name, backend_id = classify_tokenizer_backend(
+        tok_class=tok_class, vocab=vocab, tok_json=tok_json, scores=scores
     )
-    # Prefer explicit class / newline stand-in for byte-level.
-    if "gpt2" in tok_class or (
-        "Ġ".encode("utf-8") in piece_to_id and b"\xc4\x8a" in piece_to_id
-        and tok_json is not None and (tok_json.get("model") or {}).get("merges")
-    ):
-        is_gpt2_byte = True
-
-    if is_gpt2_byte and tok_json and (tok_json.get("model") or {}).get("merges"):
+    if backend_id == BACKEND_GPT2_BYTE_BPE:
+        if not tok_json or not (tok_json.get("model") or {}).get("merges"):
+            raise SystemExit("GPT-2 byte BPE export requires tokenizer.json merges")
         merges = _merges_from_tokenizer_json(tok_json, piece_to_id)
-        backend_name = "gpt2_byte_bpe"
-        backend_id = BACKEND_GPT2_BYTE_BPE
         scores = None
-    elif tok_json and (tok_json.get("model") or {}).get("merges") and not is_gpt2_byte:
+    elif backend_id == BACKEND_MERGE_LITERAL:
+        if not tok_json or not (tok_json.get("model") or {}).get("merges"):
+            raise SystemExit("HF BPE merge export requires tokenizer.json merges")
         merges = _merges_from_tokenizer_json(tok_json, piece_to_id)
-        # Llama SPM exported as BPE in tokenizer.json still uses ▁
-        if "▁".encode("utf-8") in piece_to_id and b"\xc4\x8a" not in piece_to_id:
-            backend_name = "hf_bpe_merges"
-            backend_id = BACKEND_MERGE_LITERAL
-        elif "Ġ".encode("utf-8") in piece_to_id and b"\xc4\x8a" in piece_to_id:
-            backend_name = "gpt2_byte_bpe"
-            backend_id = BACKEND_GPT2_BYTE_BPE
-        else:
-            backend_name = "hf_bpe_merges"
-            backend_id = BACKEND_MERGE_LITERAL
         scores = None
-    elif scores is not None:
-        backend_name = "sentencepiece_scores"
-        backend_id = BACKEND_SCORE_BPE
+    elif backend_id == BACKEND_SCORE_BPE:
         merges = []
     else:
-        raise SystemExit(
-            "Unable to export a supported tokenizer backend for this model "
-            "(need GPT-2 byte BPE merges, HF BPE merges, or SentencePiece scores)."
-        )
+        raise SystemExit(f"internal error: unknown backend_id={backend_id}")
 
-    space_marker = _detect_space_marker(vocab)
+    space_marker = _detect_space_marker(vocab, backend_id)
     add_dummy = False if backend_id == BACKEND_GPT2_BYTE_BPE else _infer_add_dummy_prefix(
-        tokenizer, vocab, merges, scores
+        tokenizer, vocab, merges, scores, backend_id
     )
     bos = int(getattr(tokenizer, "bos_token_id", None) or getattr(cfg, "bos_token_id", 1) or 0)
     eos = int(getattr(tokenizer, "eos_token_id", None) or getattr(cfg, "eos_token_id", 2) or 0)
@@ -401,6 +433,7 @@ def export_hf(
         "unk_token_id": unk,
         "pad_token_id": pad,
         "stop_token_ids": stop_ids,
+        "special_token_ids": stop_ids,  # at minimum stops; C++ also derives angle-bracket specials
         "chat_template": getattr(tokenizer, "chat_template", None),
         "dim": dim,
         "n_layers": n_layers,
