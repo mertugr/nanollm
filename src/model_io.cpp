@@ -90,9 +90,10 @@ void write_config(std::ostream& out, const ModelConfig& config) {
     write_pod<std::int64_t>(out, config.eos_token_id);
     write_pod<std::int64_t>(out, config.unk_token_id);
     write_pod<std::uint8_t>(out, config.tie_embeddings ? 1 : 0);
+    write_pod<std::uint8_t>(out, static_cast<std::uint8_t>(config.rope_layout));
 }
 
-ModelConfig read_config(std::istream& in) {
+ModelConfig read_config_fields(std::istream& in, std::uint32_t version) {
     ModelConfig config;
     config.dim = read_pod<std::int64_t>(in);
     config.n_layers = read_pod<std::int64_t>(in);
@@ -107,6 +108,11 @@ ModelConfig read_config(std::istream& in) {
     config.eos_token_id = read_pod<std::int64_t>(in);
     config.unk_token_id = read_pod<std::int64_t>(in);
     config.tie_embeddings = read_pod<std::uint8_t>(in) != 0;
+    if (version >= 2) {
+        config.rope_layout = static_cast<RopeLayout>(read_pod<std::uint8_t>(in));
+    } else {
+        config.rope_layout = RopeLayout::Interleaved;
+    }
     validate_model_config(config);
     return config;
 }
@@ -157,12 +163,12 @@ ModelFile load_model(const std::string& path) {
         throw IoError("invalid model magic");
     }
     const auto version = read_pod<std::uint32_t>(in);
-    if (version != kModelFormatVersion) {
+    if (version < 1 || version > kModelFormatVersion) {
         throw IoError("unsupported model format version");
     }
 
     ModelFile file;
-    file.config = read_config(in);
+    file.config = read_config_fields(in, version);
     file.weights.tok_embeddings = read_tensor(in);
     file.weights.layers.resize(static_cast<std::size_t>(file.config.n_layers));
     for (auto& layer : file.weights.layers) {

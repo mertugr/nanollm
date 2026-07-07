@@ -158,6 +158,14 @@ inline bool is_row_major_contiguous(const Shape& shape, const Strides& strides) 
     return true;
 }
 
+// RoPE pairing layout.
+// Interleaved: rotate (0,1), (2,3), ...  (Meta / llama2.c)
+// Half: HF rotate_half on (i, i+d/2) with duplicated freqs (Hugging Face Llama).
+enum class RopeLayout : std::uint8_t {
+    Interleaved = 0,
+    Half = 1,
+};
+
 // Llama-style model hyperparameters. Populated in later phases when loading weights.
 struct ModelConfig {
     index_t dim = 0;
@@ -173,6 +181,7 @@ struct ModelConfig {
     index_t eos_token_id = 2;
     index_t unk_token_id = 0;
     bool tie_embeddings = false;
+    RopeLayout rope_layout = RopeLayout::Interleaved;
 
     index_t head_dim() const {
         if (n_heads <= 0) {

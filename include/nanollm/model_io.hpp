@@ -8,7 +8,7 @@
 namespace nanollm {
 
 inline constexpr char kModelMagic[4] = {'N', 'L', 'L', 'M'};
-inline constexpr std::uint32_t kModelFormatVersion = 1;
+inline constexpr std::uint32_t kModelFormatVersion = 2;
 
 struct ModelFile {
     ModelConfig config;

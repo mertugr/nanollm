@@ -14,6 +14,7 @@ struct GenerateConfig {
     index_t max_new_tokens = 32;
     bool add_bos = true;
     bool stop_on_eos = true;
+    std::vector<index_t> stop_token_ids;  // empty => use eos_token_id only
     SamplerConfig sampler;
 };
 

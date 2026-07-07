@@ -1,8 +1,23 @@
 #include "nanollm/generate.hpp"
 
-#include <stdexcept>
+#include <algorithm>
+#include <unordered_set>
 
 namespace nanollm {
+namespace {
+
+bool is_stop_token(index_t token, index_t eos_token_id, const GenerateConfig& config) {
+    if (!config.stop_on_eos) {
+        return false;
+    }
+    if (!config.stop_token_ids.empty()) {
+        return std::find(config.stop_token_ids.begin(), config.stop_token_ids.end(), token) !=
+               config.stop_token_ids.end();
+    }
+    return token == eos_token_id;
+}
+
+}  // namespace
 
 GenerateResult generate_tokens(LlamaModel& model,
                                const std::vector<index_t>& prompt_tokens,
@@ -41,7 +56,7 @@ GenerateResult generate_tokens(LlamaModel& model,
         if (on_token) {
             on_token(next);
         }
-        if (config.stop_on_eos && next == eos_token_id) {
+        if (is_stop_token(next, eos_token_id, config)) {
             break;
         }
         last_logits = model.forward_token(next, model.cache().seq_len());
@@ -64,9 +79,15 @@ GenerateResult generate_text(LlamaModel& model,
         tokenizer.eos_id(),
         config,
         [&](index_t token) {
-            if (on_token) {
-                on_token(token, tokenizer.decode({token}, /*skip_special=*/false));
+            if (!on_token) {
+                return;
             }
+            // Do not stream control tokens (e.g. <|im_end|>); final text also skips them.
+            if (tokenizer.is_special(token)) {
+                on_token(token, "");
+                return;
+            }
+            on_token(token, tokenizer.decode({token}, /*skip_special=*/false));
         });
     result.text = tokenizer.decode(result.token_ids, /*skip_special=*/true);
     return result;

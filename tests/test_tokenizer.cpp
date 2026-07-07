@@ -162,3 +162,24 @@ NANOLLM_TEST(tokenizer_v2_save_load_preserves_scores_and_prefix_flag) {
     EXPECT_TRUE(loaded.decode(b, true) == expected_decode(loaded, sample));
     std::filesystem::remove(path);
 }
+
+NANOLLM_TEST(tokenizer_gpt2_byte_maps_newline_not_glyph) {
+    Tokenizer tok = make_tiny_gpt2_byte_test_tokenizer();
+    EXPECT_TRUE(tok.uses_gpt2_byte_bpe());
+    // encode a string with newline and space
+    const std::string text = "Hello\n world";
+    const auto ids = tok.encode(text, false, false);
+    const std::string decoded = tok.decode(ids, true);
+    EXPECT_TRUE(decoded == text);
+    EXPECT_TRUE(decoded.find("Ċ") == std::string::npos);
+    EXPECT_TRUE(decoded.find('\n') != std::string::npos);
+}
+
+NANOLLM_TEST(tokenizer_gpt2_byte_encoder_tables) {
+    // newline byte 10 -> Ċ stand-in, and reverse maps back
+    const std::string enc = gpt2_byte_encoder(10);
+    EXPECT_TRUE(!enc.empty());
+    EXPECT_TRUE(enc != "\n");
+    // space
+    EXPECT_TRUE(gpt2_byte_encoder(32) == std::string(kSpaceMarkerGpt2));
+}
