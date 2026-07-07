@@ -57,6 +57,82 @@ def resolve_rope_type(cfg) -> str:
 SUPPORTED_ARCH = {"LlamaForCausalLM", "Qwen2ForCausalLM", "MistralForCausalLM", "Phi3ForCausalLM"}
 
 
+def _tensor_from_state(state, key: str) -> np.ndarray:
+    if key not in state:
+        raise KeyError(f"missing weight key: {key}")
+    return state[key].detach().cpu().numpy()
+
+
+def _split_phi3_layer_weights(
+    state, layer_idx: int, dim: int, q_dim: int, kv_dim: int, ffn_dim: int
+) -> dict:
+    """Phi-3 fuses QKV into qkv_proj and gate/up into gate_up_proj (no biases)."""
+    p = f"model.layers.{layer_idx}"
+    # HF Linear weights are [out, in].
+    qkv = _tensor_from_state(state, f"{p}.self_attn.qkv_proj.weight")
+    expect_qkv = q_dim + 2 * kv_dim
+    if qkv.shape != (expect_qkv, dim):
+        raise ValueError(f"layer {layer_idx} qkv_proj shape {qkv.shape} expected {(expect_qkv, dim)}")
+    wq_hf = qkv[:q_dim, :]
+    wk_hf = qkv[q_dim : q_dim + kv_dim, :]
+    wv_hf = qkv[q_dim + kv_dim :, :]
+
+    gate_up = _tensor_from_state(state, f"{p}.mlp.gate_up_proj.weight")
+    if gate_up.shape != (2 * ffn_dim, dim):
+        raise ValueError(
+            f"layer {layer_idx} gate_up_proj shape {gate_up.shape} expected {(2 * ffn_dim, dim)}"
+        )
+    w_gate_hf = gate_up[:ffn_dim, :]
+    w_up_hf = gate_up[ffn_dim:, :]
+
+    return {
+        "attn_norm": _tensor_from_state(state, f"{p}.input_layernorm.weight"),
+        "wq": transpose_out_in(wq_hf),
+        "wk": transpose_out_in(wk_hf),
+        "wv": transpose_out_in(wv_hf),
+        "wo": transpose_out_in(_tensor_from_state(state, f"{p}.self_attn.o_proj.weight")),
+        "ffn_norm": _tensor_from_state(state, f"{p}.post_attention_layernorm.weight"),
+        "w_gate": transpose_out_in(w_gate_hf),
+        "w_up": transpose_out_in(w_up_hf),
+        "w_down": transpose_out_in(_tensor_from_state(state, f"{p}.mlp.down_proj.weight")),
+    }
+
+
+def _split_llama_like_layer_weights(
+    state, layer_idx: int, dim: int, q_dim: int, kv_dim: int, ffn_dim: int, has_qkv_bias: bool
+) -> dict:
+    """Llama / Qwen2 / Mistral-style separate projections."""
+    p = f"model.layers.{layer_idx}"
+    layer = {
+        "attn_norm": _tensor_from_state(state, f"{p}.input_layernorm.weight"),
+        "wq": transpose_out_in(_tensor_from_state(state, f"{p}.self_attn.q_proj.weight")),
+        "wk": transpose_out_in(_tensor_from_state(state, f"{p}.self_attn.k_proj.weight")),
+        "wv": transpose_out_in(_tensor_from_state(state, f"{p}.self_attn.v_proj.weight")),
+        "wo": transpose_out_in(_tensor_from_state(state, f"{p}.self_attn.o_proj.weight")),
+        "ffn_norm": _tensor_from_state(state, f"{p}.post_attention_layernorm.weight"),
+        "w_gate": transpose_out_in(_tensor_from_state(state, f"{p}.mlp.gate_proj.weight")),
+        "w_up": transpose_out_in(_tensor_from_state(state, f"{p}.mlp.up_proj.weight")),
+        "w_down": transpose_out_in(_tensor_from_state(state, f"{p}.mlp.down_proj.weight")),
+    }
+    if has_qkv_bias:
+        layer["bq"] = np.ascontiguousarray(
+            _tensor_from_state(state, f"{p}.self_attn.q_proj.bias").astype(np.float32)
+        )
+        layer["bk"] = np.ascontiguousarray(
+            _tensor_from_state(state, f"{p}.self_attn.k_proj.bias").astype(np.float32)
+        )
+        layer["bv"] = np.ascontiguousarray(
+            _tensor_from_state(state, f"{p}.self_attn.v_proj.bias").astype(np.float32)
+        )
+        if layer["bq"].shape != (q_dim,):
+            raise ValueError(f"layer {layer_idx} bq shape {layer['bq'].shape} expected {(q_dim,)}")
+        if layer["bk"].shape != (kv_dim,):
+            raise ValueError(f"layer {layer_idx} bk shape {layer['bk'].shape} expected {(kv_dim,)}")
+        if layer["bv"].shape != (kv_dim,):
+            raise ValueError(f"layer {layer_idx} bv shape {layer['bv'].shape} expected {(kv_dim,)}")
+    return layer
+
+
 def _require_hf():
     try:
         import torch
@@ -238,6 +314,8 @@ def _infer_chat_family(model_id: str, tokenizer) -> str:
         return "chatml"
     if "qwen" in mid:
         return "chatml"  # Qwen2 instruct uses ChatML + default system in HF jinja
+    if "phi-3" in mid or "phi3" in mid:
+        return "hf_jinja"  # Phi-3 uses a custom chat template; prefer hf_render_chat
     if "chatml" in tmpl or "<|im_start|>" in tmpl:
         return "chatml"
     if "<|begin_of_text|>" in tmpl or "header_id" in tmpl:
@@ -257,6 +335,11 @@ def export_hf(
     meta_out: Path | None = None,
 ) -> dict:
     torch, AutoConfig, AutoModelForCausalLM, AutoTokenizer = _require_hf()
+
+    # Phi-3 ships custom modeling files on the Hub.
+    if not trust_remote_code and ("phi-3" in model_id.lower() or "phi3" in model_id.lower()):
+        trust_remote_code = True
+        print("note: enabling trust_remote_code for Phi-3-style model id", file=sys.stderr)
 
     cfg = AutoConfig.from_pretrained(
         model_id, revision=revision, trust_remote_code=trust_remote_code
@@ -334,41 +417,37 @@ def export_hf(
     if not tie and "lm_head.weight" not in state:
         tie = True
 
-    head_dim = dim // n_heads
+    head_dim = int(getattr(cfg, "head_dim", None) or (dim // n_heads))
+    if dim // n_heads != head_dim and not hasattr(cfg, "head_dim"):
+        # Prefer explicit head_dim when present (some configs).
+        head_dim = dim // n_heads
     kv_dim = n_kv_heads * head_dim
     q_dim = n_heads * head_dim
-    # Qwen2: q/k/v projection biases; Llama: typically absent.
-    has_qkv_bias = any(
-        f"model.layers.{i}.self_attn.q_proj.bias" in state for i in range(min(1, n_layers))
-    ) or (f"model.layers.0.self_attn.q_proj.bias" in state)
+    primary_arch = (getattr(cfg, "architectures", None) or ["LlamaForCausalLM"])[0]
+    # Phi-3 fuses QKV / gate+up; detect by arch or weight key.
+    is_phi3 = primary_arch == "Phi3ForCausalLM" or (
+        "model.layers.0.self_attn.qkv_proj.weight" in state
+    )
+    # Qwen2 has q/k/v biases; Llama / Mistral / Phi-3 typically do not.
+    has_qkv_bias = (not is_phi3) and ("model.layers.0.self_attn.q_proj.bias" in state)
 
     layers = []
     for i in range(n_layers):
-        p = f"model.layers.{i}"
-        layer = {
-            "attn_norm": tensor(f"{p}.input_layernorm.weight"),
-            "wq": transpose_out_in(tensor(f"{p}.self_attn.q_proj.weight")),
-            "wk": transpose_out_in(tensor(f"{p}.self_attn.k_proj.weight")),
-            "wv": transpose_out_in(tensor(f"{p}.self_attn.v_proj.weight")),
-            "wo": transpose_out_in(tensor(f"{p}.self_attn.o_proj.weight")),
-            "ffn_norm": tensor(f"{p}.post_attention_layernorm.weight"),
-            "w_gate": transpose_out_in(tensor(f"{p}.mlp.gate_proj.weight")),
-            "w_up": transpose_out_in(tensor(f"{p}.mlp.up_proj.weight")),
-            "w_down": transpose_out_in(tensor(f"{p}.mlp.down_proj.weight")),
-        }
-        if has_qkv_bias:
-            layer["bq"] = np.ascontiguousarray(tensor(f"{p}.self_attn.q_proj.bias").astype(np.float32))
-            layer["bk"] = np.ascontiguousarray(tensor(f"{p}.self_attn.k_proj.bias").astype(np.float32))
-            layer["bv"] = np.ascontiguousarray(tensor(f"{p}.self_attn.v_proj.bias").astype(np.float32))
-            if layer["bq"].shape != (q_dim,):
-                raise ValueError(f"layer {i} bq shape {layer['bq'].shape} expected {(q_dim,)}")
-            if layer["bk"].shape != (kv_dim,):
-                raise ValueError(f"layer {i} bk shape {layer['bk'].shape} expected {(kv_dim,)}")
+        if is_phi3:
+            layer = _split_phi3_layer_weights(state, i, dim, q_dim, kv_dim, ffn_dim)
+        else:
+            layer = _split_llama_like_layer_weights(
+                state, i, dim, q_dim, kv_dim, ffn_dim, has_qkv_bias
+            )
         layers.append(layer)
         if layers[-1]["wq"].shape != (dim, q_dim):
             raise ValueError(f"layer {i} wq shape {layers[-1]['wq'].shape} expected {(dim, q_dim)}")
         if layers[-1]["wk"].shape != (dim, kv_dim):
             raise ValueError(f"layer {i} wk shape {layers[-1]['wk'].shape} expected {(dim, kv_dim)}")
+        if layers[-1]["w_gate"].shape != (dim, ffn_dim):
+            raise ValueError(
+                f"layer {i} w_gate shape {layers[-1]['w_gate'].shape} expected {(dim, ffn_dim)}"
+            )
 
     final_norm = tensor("model.norm.weight")
     lm_head = None if tie else transpose_out_in(tensor("lm_head.weight"))
@@ -533,7 +612,8 @@ def export_hf(
     hf_ids = tokenizer.encode(probe, add_special_tokens=True)
     print(
         f"exported HF {model_id} -> {model_out}, {tok_out}, {meta_path}\n"
-        f"  backend={backend_name} rope_theta={rope_theta} rope_layout=half has_qkv_bias={int(has_qkv_bias)} "
+        f"  arch={primary_arch} phi3_fused={int(is_phi3)} backend={backend_name} "
+        f"rope_theta={rope_theta} rope_layout=half has_qkv_bias={int(has_qkv_bias)} "
         f"space_marker={space_marker!r} add_dummy_prefix={add_dummy} "
         f"vocab={vocab_size} layers={n_layers} stop_ids={stop_ids}\n"
         f"  hf_encode({probe!r})={hf_ids}"
