@@ -10,7 +10,7 @@ No external ML or math libraries at runtime — tensors, ops, attention, KV cach
 - Phase 2: `.nanollm` weights I/O, tokenizer, sampler, `generate`, CLI
 - Phase 3: small real checkpoints (default: Karpathy `stories15M`), SentencePiece `▁` + score BPE, export tools
 - Phase 3.1: strong Hugging Face export/parity path, chat families, multi-stop tokens, `encode`/`dump-logits`
-- Phase 4: **int8** / **int4** weight quantization; **Qwen2ForCausalLM** (0.5B-Instruct) with QKV bias + HF parity path
+- Phase 4: **int8** / **int4** weight quantization; **Qwen2ForCausalLM**; **RoPE scaling** (default / linear / dynamic NTK / YaRN)
 
 ## Int8 quantized weights (Phase 4)
 
@@ -61,6 +61,20 @@ Notes:
 - Export writes `.nanollm` **v4** with `has_qkv_bias=1` (Qwen2 q/k/v biases; `o_proj` has no bias).
 - `rope_theta` is read from `rope_scaling` (1e6 for Qwen2-0.5B).
 - Prefer `hf_render_chat.py` over approximate C++ `chatml` (HF template injects the default system message).
+
+
+## RoPE scaling (linear / dynamic NTK / YaRN)
+
+Runtime supports HF-style `rope_scaling` (transformers `modeling_rope_utils`):
+
+| `rope_type` | Behavior |
+|-------------|----------|
+| `default` | Plain `rope_theta` (also reads θ from `rope_scaling.rope_theta`) |
+| `linear` | `inv_freq /= factor` |
+| `dynamic` | NTK-aware base grows with `seq_len` (floored by `max_position_embeddings`) |
+| `yarn` | NTK-by-parts blend + `attention_factor` on cos/sin |
+
+Export writes these into `.nanollm` **v5**. Unsupported types still fail closed.
 
 
 ## Build

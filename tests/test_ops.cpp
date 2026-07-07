@@ -284,3 +284,119 @@ NANOLLM_TEST(ops_rope_half_matches_rotate_half_formula) {
     Tensor z = rope(x, 2, 10000.0f, RopeLayout::Interleaved);
     EXPECT_TRUE(max_abs_diff(y, z) > 1e-3f);
 }
+
+NANOLLM_TEST(ops_rope_linear_scaling_matches_inv_freq_div_factor) {
+    // inv_freq_linear[j] = inv_freq_default[j] / factor
+    const index_t dim = 64;
+    f32 inv_def[32];
+    f32 inv_lin[32];
+    f32 af = 0;
+    RopeScaling def{};
+    def.type = RopeScalingType::Default;
+    compute_rope_inv_freq(inv_def, dim, 10000.0f, def, 2048, 2048, &af);
+    RopeScaling lin{};
+    lin.type = RopeScalingType::Linear;
+    lin.factor = 4.0f;
+    compute_rope_inv_freq(inv_lin, dim, 10000.0f, lin, 2048, 2048, &af);
+    for (index_t j = 0; j < 32; ++j) {
+        const f32 expect = inv_def[j] / 4.0f;
+        EXPECT_TRUE(std::fabs(inv_lin[j] - expect) < 1e-6f * std::max(1.0f, std::fabs(expect)));
+    }
+}
+
+NANOLLM_TEST(ops_rope_dynamic_ntk_unchanged_at_max_pos) {
+    // When seq_len == max_pos, dynamic base scale factor is 1 → same as default.
+    const index_t dim = 64;
+    f32 inv_def[32];
+    f32 inv_dyn[32];
+    f32 af = 0;
+    RopeScaling def{};
+    compute_rope_inv_freq(inv_def, dim, 10000.0f, def, 2048, 2048, &af);
+    RopeScaling dyn{};
+    dyn.type = RopeScalingType::Dynamic;
+    dyn.factor = 8.0f;
+    compute_rope_inv_freq(inv_dyn, dim, 10000.0f, dyn, 2048, 2048, &af);
+    for (index_t j = 0; j < 32; ++j) {
+        EXPECT_TRUE(std::fabs(inv_dyn[j] - inv_def[j]) < 1e-5f * std::max(1.0f, std::fabs(inv_def[j])));
+    }
+}
+
+NANOLLM_TEST(ops_rope_dynamic_ntk_changes_when_seq_grows) {
+    const index_t dim = 64;
+    f32 inv_short[32];
+    f32 inv_long[32];
+    f32 af = 0;
+    RopeScaling dyn{};
+    dyn.type = RopeScalingType::Dynamic;
+    dyn.factor = 4.0f;
+    compute_rope_inv_freq(inv_short, dim, 10000.0f, dyn, 2048, 2048, &af);
+    compute_rope_inv_freq(inv_long, dim, 10000.0f, dyn, 2048, 8192, &af);
+    // Lower frequencies (larger j) should differ when base increases.
+    f32 max_rel = 0.0f;
+    for (index_t j = 0; j < 32; ++j) {
+        max_rel = std::max(max_rel, std::fabs(inv_long[j] - inv_short[j]) /
+                                        std::max(1e-12f, std::fabs(inv_short[j])));
+    }
+    EXPECT_TRUE(max_rel > 1e-3f);
+}
+
+NANOLLM_TEST(ops_rope_yarn_matches_hf_formula_sample) {
+    // Cross-check a few inv_freq values against transformers.modeling_rope_utils logic (reimplemented).
+    const index_t dim = 64;
+    const f32 base = 10000.0f;
+    const f32 factor = 8.0f;
+    const index_t orig_max = 4096;
+    f32 inv[32];
+    f32 af = 0;
+    RopeScaling yarn{};
+    yarn.type = RopeScalingType::Yarn;
+    yarn.factor = factor;
+    yarn.original_max_position_embeddings = orig_max;
+    yarn.beta_fast = 32.0f;
+    yarn.beta_slow = 1.0f;
+    yarn.yarn_truncate = true;
+    compute_rope_inv_freq(inv, dim, base, yarn, /*max_pos=*/32768, /*seq_len=*/0, &af);
+    EXPECT_TRUE(af > 1.0f);  // mscale for factor 8
+
+    // Manual HF blend for j=0 (highest frequency): often near extrapolation end of ramp.
+    auto find_corr = [&](f32 num_rot) {
+        return (static_cast<f32>(dim) *
+                std::log(static_cast<f32>(orig_max) / (num_rot * 2.0f * 3.14159265358979323846f))) /
+               (2.0f * std::log(base));
+    };
+    f32 low = std::floor(find_corr(32.0f));
+    f32 high = std::ceil(find_corr(1.0f));
+    low = std::max(low, 0.0f);
+    high = std::min(high, static_cast<f32>(dim - 1));
+    for (index_t j : {0, 8, 16, 31}) {
+        const f32 pos_freq = std::pow(base, static_cast<f32>(2 * j) / static_cast<f32>(dim));
+        const f32 inv_ext = 1.0f / pos_freq;
+        const f32 inv_int = 1.0f / (factor * pos_freq);
+        f32 ramp = 0.0f;
+        if (high != low) {
+            ramp = (static_cast<f32>(j) - low) / (high - low);
+            if (ramp < 0) ramp = 0;
+            if (ramp > 1) ramp = 1;
+        }
+        const f32 inv_ext_factor = 1.0f - ramp;
+        const f32 expect = inv_int * (1.0f - inv_ext_factor) + inv_ext * inv_ext_factor;
+        EXPECT_TRUE(std::fabs(inv[j] - expect) < 1e-5f * std::max(1.0f, std::fabs(expect)));
+    }
+}
+
+NANOLLM_TEST(ops_rope_yarn_attention_factor_scales_rotation) {
+    // With attention_factor=2, rotated vector should match default applied twice on the trig scale.
+    Tensor x = Tensor::from_vector({8}, {0.1f, -0.2f, 0.3f, -0.4f, 0.5f, -0.6f, 0.7f, -0.8f});
+    Tensor a = x.clone();
+    Tensor b = x.clone();
+    RopeScaling def{};
+    rope_inplace(a, 7, 10000.0f, RopeLayout::Half, def, 2048, 8);
+    RopeScaling yarn{};
+    yarn.type = RopeScalingType::Yarn;
+    yarn.factor = 1.0f;  // inv_freq same as default when factor=1
+    yarn.original_max_position_embeddings = 2048;
+    yarn.attention_factor = 2.0f;
+    rope_inplace(b, 7, 10000.0f, RopeLayout::Half, yarn, 2048, 8);
+    // Not equal to a; attention_factor multiplies cos/sin.
+    EXPECT_TRUE(max_abs_diff(a, b) > 1e-4f);
+}

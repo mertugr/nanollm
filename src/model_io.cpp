@@ -85,6 +85,16 @@ void write_config(std::ostream& out, const ModelConfig& config, WeightFormat wei
     write_pod<std::uint8_t>(out, static_cast<std::uint8_t>(config.rope_layout));
     write_pod<std::uint8_t>(out, static_cast<std::uint8_t>(weight_format));
     write_pod<std::uint8_t>(out, config.has_qkv_bias ? 1 : 0);
+    // v5 rope scaling
+    write_pod<std::uint8_t>(out, static_cast<std::uint8_t>(config.rope_scaling.type));
+    write_pod<f32>(out, config.rope_scaling.factor);
+    write_pod<std::int64_t>(out, config.rope_scaling.original_max_position_embeddings);
+    write_pod<f32>(out, config.rope_scaling.beta_fast);
+    write_pod<f32>(out, config.rope_scaling.beta_slow);
+    write_pod<f32>(out, config.rope_scaling.attention_factor);
+    write_pod<f32>(out, config.rope_scaling.mscale);
+    write_pod<f32>(out, config.rope_scaling.mscale_all_dim);
+    write_pod<std::uint8_t>(out, config.rope_scaling.yarn_truncate ? 1 : 0);
 }
 
 void write_quant_matrix(std::ostream& out, const QuantMatrix& qm) {
@@ -196,6 +206,17 @@ ConfigHeader read_config_fields(std::istream& in, std::uint32_t version) {
         config.has_qkv_bias = read_pod<std::uint8_t>(in) != 0;
     } else {
         config.has_qkv_bias = false;
+    }
+    if (version >= 5) {
+        config.rope_scaling.type = static_cast<RopeScalingType>(read_pod<std::uint8_t>(in));
+        config.rope_scaling.factor = read_pod<f32>(in);
+        config.rope_scaling.original_max_position_embeddings = read_pod<std::int64_t>(in);
+        config.rope_scaling.beta_fast = read_pod<f32>(in);
+        config.rope_scaling.beta_slow = read_pod<f32>(in);
+        config.rope_scaling.attention_factor = read_pod<f32>(in);
+        config.rope_scaling.mscale = read_pod<f32>(in);
+        config.rope_scaling.mscale_all_dim = read_pod<f32>(in);
+        config.rope_scaling.yarn_truncate = read_pod<std::uint8_t>(in) != 0;
     }
     validate_model_config(config);
     return hdr;

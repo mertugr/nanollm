@@ -21,14 +21,40 @@ void silu(const Tensor& x, Tensor& out);
 Tensor silu(const Tensor& x);
 void silu_inplace(Tensor& x);
 
+// Compute inv_freq[j] for j in [0, head_dim/2) matching HF arange(0,d,2)/d convention.
+// seq_len is used by Dynamic NTK (typically current sequence length, floored by context_len).
+// attention_factor_out: YaRN multiplies cos/sin by this; otherwise 1.
+void compute_rope_inv_freq(f32* inv_freq,
+                           index_t head_dim,
+                           f32 rope_theta,
+                           const RopeScaling& scaling,
+                           index_t max_position_embeddings,
+                           index_t seq_len,
+                           f32* attention_factor_out);
+
 // RoPE on last dimension (must be even).
 // Interleaved: Meta/llama2.c pairs (i,i+1).
 // Half: HF rotate_half pairs (i, i+d/2).
 // Rank-1/2/3; rank-3 uses pos as start position of first sequence row.
-void rope_inplace(Tensor& x, index_t pos, f32 theta = 10000.0f,
-                  RopeLayout layout = RopeLayout::Interleaved);
-Tensor rope(const Tensor& x, index_t pos, f32 theta = 10000.0f,
-            RopeLayout layout = RopeLayout::Interleaved);
+// seq_len: for Dynamic NTK; pass pos+1 (or full prompt length) at decode time.
+void rope_inplace(Tensor& x,
+                  index_t pos,
+                  f32 theta = 10000.0f,
+                  RopeLayout layout = RopeLayout::Interleaved,
+                  const RopeScaling& scaling = RopeScaling{},
+                  index_t max_position_embeddings = 0,
+                  index_t seq_len = 0);
+Tensor rope(const Tensor& x,
+            index_t pos,
+            f32 theta = 10000.0f,
+            RopeLayout layout = RopeLayout::Interleaved,
+            const RopeScaling& scaling = RopeScaling{},
+            index_t max_position_embeddings = 0,
+            index_t seq_len = 0);
+
+// Convenience: use full ModelConfig fields.
+void rope_inplace(Tensor& x, index_t pos, const ModelConfig& config, index_t seq_len);
+Tensor rope(const Tensor& x, index_t pos, const ModelConfig& config, index_t seq_len);
 
 void embedding_lookup(const Tensor& weight, const std::vector<index_t>& tokens, Tensor& out);
 Tensor embedding_lookup(const Tensor& weight, const std::vector<index_t>& tokens);

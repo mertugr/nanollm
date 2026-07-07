@@ -10,7 +10,7 @@ from typing import BinaryIO, Iterable
 import numpy as np
 
 NLLM_MAGIC = b"NLLM"
-NLLM_VERSION = 4
+NLLM_VERSION = 5
 NTOK_MAGIC = b"NTOK"
 NTOK_VERSION = 4
 MAX_DIMS = 4
@@ -64,6 +64,15 @@ def write_model(
     rope_layout: int = 0,  # 0=interleaved, 1=half (HF)
     weight_format: int = 0,  # 0=f32
     has_qkv_bias: bool = False,
+    rope_scaling_type: int = 0,  # 0 default 1 linear 2 dynamic 3 yarn
+    rope_scaling_factor: float = 1.0,
+    rope_original_max_pos: int = 0,
+    rope_beta_fast: float = 32.0,
+    rope_beta_slow: float = 1.0,
+    rope_attention_factor: float = 0.0,
+    rope_mscale: float = 0.0,
+    rope_mscale_all_dim: float = 0.0,
+    rope_yarn_truncate: bool = True,
 ) -> None:
     if tok_embeddings.shape != (vocab_size, dim):
         raise ValueError(
@@ -97,6 +106,15 @@ def write_model(
         out.write(struct.pack("<B", int(rope_layout) & 0xFF))
         out.write(struct.pack("<B", int(weight_format) & 0xFF))
         out.write(struct.pack("<B", 1 if has_qkv_bias else 0))
+        out.write(struct.pack("<B", int(rope_scaling_type) & 0xFF))
+        out.write(struct.pack("<f", float(rope_scaling_factor)))
+        out.write(struct.pack("<q", int(rope_original_max_pos)))
+        out.write(struct.pack("<f", float(rope_beta_fast)))
+        out.write(struct.pack("<f", float(rope_beta_slow)))
+        out.write(struct.pack("<f", float(rope_attention_factor)))
+        out.write(struct.pack("<f", float(rope_mscale)))
+        out.write(struct.pack("<f", float(rope_mscale_all_dim)))
+        out.write(struct.pack("<B", 1 if rope_yarn_truncate else 0))
         write_tensor(out, tok_embeddings)
         for layer in layers:
             for key in ("attn_norm", "wq", "wk", "wv"):
