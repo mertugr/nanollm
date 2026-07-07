@@ -9,7 +9,14 @@ from pathlib import Path
 
 import numpy as np
 
-from nanollm_format import transpose_out_in, write_meta, write_model, write_tokenizer
+from nanollm_format import (
+    BACKEND_SCORE_BPE,
+    ROPE_INTERLEAVED,
+    transpose_out_in,
+    write_meta,
+    write_model,
+    write_tokenizer,
+)
 
 
 def load_llama2c_tokenizer(path: Path, vocab_size: int) -> tuple[list[bytes], list[float], int]:
@@ -106,6 +113,7 @@ def export_llama2c(bin_path: Path, tokenizer_bin: Path, model_out: Path, tok_out
         layers=layers,
         final_norm=final_norm,
         lm_head=lm_head,
+        rope_layout=ROPE_INTERLEAVED,
     )
     write_tokenizer(
         tok_out,
@@ -115,6 +123,7 @@ def export_llama2c(bin_path: Path, tokenizer_bin: Path, model_out: Path, tok_out
         unk_id=unk_id,
         add_dummy_prefix=True,
         scores=scores,
+        backend=BACKEND_SCORE_BPE,
     )
     write_meta(
         model_out.with_suffix(".meta.json"),
@@ -132,6 +141,8 @@ def export_llama2c(bin_path: Path, tokenizer_bin: Path, model_out: Path, tok_out
             "unk_token_id": unk_id,
             "stop_token_ids": [eos_id],
             "chat_template": None,
+            "rope_theta": 10000.0,
+            "rope_layout": "interleaved",
         },
     )
     print(f"exported llama2.c checkpoint -> {model_out} ({dim}d, {n_layers}L, vocab={vocab_size}) and {tok_out}")

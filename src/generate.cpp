@@ -79,9 +79,15 @@ GenerateResult generate_text(LlamaModel& model,
         tokenizer.eos_id(),
         config,
         [&](index_t token) {
-            if (on_token) {
-                on_token(token, tokenizer.decode({token}, /*skip_special=*/false));
+            if (!on_token) {
+                return;
             }
+            // Do not stream control tokens (e.g. <|im_end|>); final text also skips them.
+            if (tokenizer.is_special(token)) {
+                on_token(token, "");
+                return;
+            }
+            on_token(token, tokenizer.decode({token}, /*skip_special=*/false));
         });
     result.text = tokenizer.decode(result.token_ids, /*skip_special=*/true);
     return result;

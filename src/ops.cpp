@@ -124,14 +124,11 @@ f32 silu_scalar(f32 v) {
     return v * sig;
 }
 
-void apply_rope_vector(f32* x, index_t head_dim, index_t pos, f32 theta) {
-    if (head_dim % 2 != 0) {
-        throw ValueError("RoPE head_dim must be even");
-    }
+void apply_rope_interleaved(f32* x, index_t head_dim, index_t pos, f32 theta) {
+    // Meta / llama2.c: rotate pairs (0,1), (2,3), ...
     const f32 inv_dim = 1.0f / static_cast<f32>(head_dim);
     for (index_t i = 0; i < head_dim; i += 2) {
-        const f32 freq =
-            1.0f / std::pow(theta, static_cast<f32>(i) * inv_dim);
+        const f32 freq = 1.0f / std::pow(theta, static_cast<f32>(i) * inv_dim);
         const f32 angle = static_cast<f32>(pos) * freq;
         const f32 c = std::cos(angle);
         const f32 s = std::sin(angle);
@@ -139,6 +136,37 @@ void apply_rope_vector(f32* x, index_t head_dim, index_t pos, f32 theta) {
         const f32 x1 = x[i + 1];
         x[i] = x0 * c - x1 * s;
         x[i + 1] = x0 * s + x1 * c;
+    }
+}
+
+void apply_rope_half(f32* x, index_t head_dim, index_t pos, f32 theta) {
+    // Hugging Face Llama: rotate_half on (i, i+d/2) with freqs for arange(0,d,2)/d.
+    const index_t half = head_dim / 2;
+    const f32 inv_dim = 1.0f / static_cast<f32>(head_dim);
+    // Temporary buffer for original values.
+    std::vector<f32> orig(static_cast<std::size_t>(head_dim));
+    std::memcpy(orig.data(), x, static_cast<std::size_t>(head_dim) * sizeof(f32));
+    for (index_t i = 0; i < half; ++i) {
+        const f32 freq = 1.0f / std::pow(theta, static_cast<f32>(2 * i) * inv_dim);
+        const f32 angle = static_cast<f32>(pos) * freq;
+        const f32 c = std::cos(angle);
+        const f32 s = std::sin(angle);
+        const f32 x1 = orig[static_cast<std::size_t>(i)];
+        const f32 x2 = orig[static_cast<std::size_t>(i + half)];
+        // q * cos + rotate_half(q) * sin, rotate_half = cat(-x2, x1)
+        x[i] = x1 * c + (-x2) * s;
+        x[i + half] = x2 * c + x1 * s;
+    }
+}
+
+void apply_rope_vector(f32* x, index_t head_dim, index_t pos, f32 theta, RopeLayout layout) {
+    if (head_dim % 2 != 0) {
+        throw ValueError("RoPE head_dim must be even");
+    }
+    if (layout == RopeLayout::Half) {
+        apply_rope_half(x, head_dim, pos, theta);
+    } else {
+        apply_rope_interleaved(x, head_dim, pos, theta);
     }
 }
 
@@ -291,7 +319,7 @@ Tensor silu(const Tensor& x) {
 
 void silu_inplace(Tensor& x) { silu(x, x); }
 
-void rope_inplace(Tensor& x, index_t pos, f32 theta) {
+void rope_inplace(Tensor& x, index_t pos, f32 theta, RopeLayout layout) {
     if (x.ndim() < 1 || x.ndim() > 3) {
         throw ShapeError("rope expects rank 1, 2, or 3");
     }
@@ -309,11 +337,11 @@ void rope_inplace(Tensor& x, index_t pos, f32 theta) {
     }
 
     if (cont.ndim() == 1) {
-        apply_rope_vector(cont.data(), head_dim, pos, theta);
+        apply_rope_vector(cont.data(), head_dim, pos, theta, layout);
     } else if (cont.ndim() == 2) {
         const index_t n_heads = cont.size(0);
         for (index_t h = 0; h < n_heads; ++h) {
-            apply_rope_vector(cont.data() + h * head_dim, head_dim, pos, theta);
+            apply_rope_vector(cont.data() + h * head_dim, head_dim, pos, theta, layout);
         }
     } else {
         const index_t seq = cont.size(0);
@@ -321,7 +349,7 @@ void rope_inplace(Tensor& x, index_t pos, f32 theta) {
         for (index_t t = 0; t < seq; ++t) {
             for (index_t h = 0; h < n_heads; ++h) {
                 f32* row = cont.data() + (t * n_heads + h) * head_dim;
-                apply_rope_vector(row, head_dim, pos + t, theta);
+                apply_rope_vector(row, head_dim, pos + t, theta, layout);
             }
         }
     }
@@ -333,9 +361,9 @@ void rope_inplace(Tensor& x, index_t pos, f32 theta) {
     }
 }
 
-Tensor rope(const Tensor& x, index_t pos, f32 theta) {
+Tensor rope(const Tensor& x, index_t pos, f32 theta, RopeLayout layout) {
     Tensor out = x.contiguous().clone();
-    rope_inplace(out, pos, theta);
+    rope_inplace(out, pos, theta, layout);
     return out;
 }
 

@@ -263,3 +263,24 @@ NANOLLM_TEST(ops_numeric_stress_determinism) {
         EXPECT_NEAR(sum, 1.0f, 1e-5f);
     }
 }
+
+NANOLLM_TEST(ops_rope_half_matches_rotate_half_formula) {
+    // head_dim=4, pos=2, theta=10000
+    Tensor x = Tensor::from_vector({4}, {1.0f, 2.0f, 3.0f, 4.0f});
+    Tensor y = rope(x, 2, 10000.0f, RopeLayout::Half);
+    const f32 inv_dim = 1.0f / 4.0f;
+    const f32 f0 = 1.0f / std::pow(10000.0f, 0.0f * inv_dim);
+    const f32 f1 = 1.0f / std::pow(10000.0f, 2.0f * inv_dim);
+    const f32 a0 = 2.0f * f0;
+    const f32 a1 = 2.0f * f1;
+    const f32 c0 = std::cos(a0), s0 = std::sin(a0);
+    const f32 c1 = std::cos(a1), s1 = std::sin(a1);
+    // x=[1,2,3,4], half pairs (1,3) and (2,4)
+    EXPECT_NEAR(y[0], 1.0f * c0 + (-3.0f) * s0, 1e-5f);
+    EXPECT_NEAR(y[2], 3.0f * c0 + 1.0f * s0, 1e-5f);
+    EXPECT_NEAR(y[1], 2.0f * c1 + (-4.0f) * s1, 1e-5f);
+    EXPECT_NEAR(y[3], 4.0f * c1 + 2.0f * s1, 1e-5f);
+    // Interleaved must differ at this pos
+    Tensor z = rope(x, 2, 10000.0f, RopeLayout::Interleaved);
+    EXPECT_TRUE(max_abs_diff(y, z) > 1e-3f);
+}

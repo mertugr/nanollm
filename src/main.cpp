@@ -181,7 +181,9 @@ int run_generate_prompt(int argc, char** argv, const std::string& prompt) {
     const auto t0 = std::chrono::steady_clock::now();
     const auto result = nanollm::generate_text(model, tokenizer, prompt, cfg,
                                                [](nanollm::index_t, const std::string& piece) {
-                                                   std::cout << piece << std::flush;
+                                                   if (!piece.empty()) {
+                                                       std::cout << piece << std::flush;
+                                                   }
                                                });
     const auto t1 = std::chrono::steady_clock::now();
     const double secs = std::chrono::duration<double>(t1 - t0).count();

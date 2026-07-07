@@ -11,7 +11,8 @@
 namespace nanollm {
 
 inline constexpr char kTokenizerMagic[4] = {'N', 'T', 'O', 'K'};
-inline constexpr std::uint32_t kTokenizerFormatVersion = 2;
+// v3 adds explicit TokenizerBackend after the v2 payload.
+inline constexpr std::uint32_t kTokenizerFormatVersion = 3;
 
 // GPT-2 uses U+0120 "Ġ"; SentencePiece often uses U+2581 "▁";
 // llama2.c tiny checkpoints use a literal ASCII space piece " ".
@@ -19,14 +20,27 @@ inline constexpr const char* kSpaceMarkerGpt2 = "Ġ";
 inline constexpr const char* kSpaceMarkerSentencePiece = "▁";
 inline constexpr const char* kSpaceMarkerAscii = " ";
 
+// How encode/decode interpret vocab pieces.
+enum class TokenizerBackend : std::uint8_t {
+    // Merge-rank BPE with literal pieces; Ġ/▁/' ' space markers.
+    MergeLiteral = 0,
+    // llama2.c / SentencePiece-style score BPE with space markers.
+    ScoreBpe = 1,
+    // GPT-2 byte-level BPE (SmolLM, GPT2Tokenizer): bytes_to_unicode + merges.
+    Gpt2ByteBpe = 2,
+};
+
 struct TokenizerData {
     std::vector<std::string> vocab;
     std::vector<std::pair<std::string, std::string>> merges;
-    std::vector<f32> scores;  // optional; enables llama2.c-style score BPE
+    std::vector<f32> scores;  // optional; enables score BPE
     index_t bos_id = 1;
     index_t eos_id = 2;
     index_t unk_id = 0;
     bool add_dummy_prefix = false;
+    // If set to a specific backend, use it; otherwise auto-detect in rebuild_indexes.
+    bool backend_explicit = false;
+    TokenizerBackend backend = TokenizerBackend::MergeLiteral;
 };
 
 class Tokenizer {
@@ -48,7 +62,9 @@ public:
     index_t eos_id() const { return eos_id_; }
     index_t unk_id() const { return unk_id_; }
     bool add_dummy_prefix() const { return add_dummy_prefix_; }
-    bool uses_score_bpe() const { return !scores_.empty(); }
+    bool uses_score_bpe() const { return backend_ == TokenizerBackend::ScoreBpe; }
+    bool uses_gpt2_byte_bpe() const { return backend_ == TokenizerBackend::Gpt2ByteBpe; }
+    TokenizerBackend backend() const { return backend_; }
     const std::string& space_marker() const { return space_marker_; }
     const std::string& token_piece(index_t id) const;
 
@@ -69,18 +85,28 @@ private:
     index_t eos_id_ = 2;
     index_t unk_id_ = 0;
     bool add_dummy_prefix_ = false;
+    TokenizerBackend backend_ = TokenizerBackend::MergeLiteral;
 
-    void rebuild_indexes();
+    void rebuild_indexes(bool backend_explicit);
+    TokenizerBackend detect_backend() const;
     std::vector<std::string> split_to_symbols(const std::string& text) const;
     std::vector<std::string> bpe_merge_ranks(std::vector<std::string> symbols) const;
     std::vector<index_t> bpe_scores(std::vector<index_t> tokens) const;
     void append_piece_ids(const std::string& piece, std::vector<index_t>& ids) const;
+    std::vector<index_t> encode_gpt2_byte_bpe(const std::string& text) const;
+    std::string bpe_gpt2_token(const std::string& token) const;
     static bool parse_byte_piece(const std::string& piece, unsigned char& byte);
     static bool starts_with_marker(const std::string& s, std::size_t pos, const std::string& marker);
-    static std::string render_piece(const std::string& piece);
+    static std::string render_piece_literal(const std::string& piece);
+    static std::string render_piece_gpt2(const std::string& piece);
 };
 
 Tokenizer make_tiny_test_tokenizer();
 Tokenizer make_tiny_sentencepiece_test_tokenizer();
+Tokenizer make_tiny_gpt2_byte_test_tokenizer();
+
+// GPT-2 bytes_to_unicode tables (public for tests).
+const std::string& gpt2_byte_encoder(unsigned char byte);
+int gpt2_byte_decoder(char32_t ch);  // returns -1 if unmapped
 
 }  // namespace nanollm

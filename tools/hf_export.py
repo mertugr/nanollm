@@ -9,7 +9,50 @@ from pathlib import Path
 
 import numpy as np
 
-from nanollm_format import transpose_out_in, write_meta, write_model, write_tokenizer
+from nanollm_format import (
+    BACKEND_GPT2_BYTE_BPE,
+    BACKEND_MERGE_LITERAL,
+    BACKEND_SCORE_BPE,
+    ROPE_HALF,
+    ROPE_INTERLEAVED,
+    transpose_out_in,
+    write_meta,
+    write_model,
+    write_tokenizer,
+)
+
+
+def resolve_rope_theta(cfg) -> float:
+    """Resolve RoPE base theta from top-level field or rope_scaling dict."""
+    top = getattr(cfg, "rope_theta", None)
+    if top is not None:
+        return float(top)
+    scaling = getattr(cfg, "rope_scaling", None)
+    if isinstance(scaling, dict) and scaling.get("rope_theta") is not None:
+        return float(scaling["rope_theta"])
+    # Some HF configs use a nested object
+    if scaling is not None and hasattr(scaling, "get"):
+        try:
+            val = scaling.get("rope_theta")
+            if val is not None:
+                return float(val)
+        except Exception:
+            pass
+    if scaling is not None and hasattr(scaling, "rope_theta"):
+        return float(scaling.rope_theta)
+    return 10000.0
+
+
+def resolve_rope_type(cfg) -> str:
+    scaling = getattr(cfg, "rope_scaling", None)
+    if isinstance(scaling, dict):
+        return str(scaling.get("rope_type") or scaling.get("type") or "default")
+    if scaling is not None and hasattr(scaling, "get"):
+        try:
+            return str(scaling.get("rope_type") or scaling.get("type") or "default")
+        except Exception:
+            pass
+    return "default"
 
 SUPPORTED_ARCH = {"LlamaForCausalLM"}
 
@@ -191,7 +234,14 @@ def export_hf(
         )
     ffn_dim = int(cfg.intermediate_size)
     context_len = int(getattr(cfg, "max_position_embeddings", 2048))
-    rope_theta = float(getattr(cfg, "rope_theta", 10000.0))
+    rope_theta = resolve_rope_theta(cfg)
+    rope_type = resolve_rope_type(cfg)
+    if rope_type not in ("default", "none", ""):
+        print(
+            f"warning: rope_type={rope_type!r} is not fully implemented; "
+            f"using default half-split RoPE with theta={rope_theta}",
+            file=sys.stderr,
+        )
     norm_eps = float(getattr(cfg, "rms_norm_eps", 1e-5))
     tie = bool(getattr(cfg, "tie_word_embeddings", False))
     if not tie and "lm_head.weight" not in state:
@@ -228,29 +278,67 @@ def export_hf(
     tok_json = _load_tokenizer_json(model_id, revision)
     merges: list[tuple[int, int]] = []
     scores: list[float] | None = _scores_from_sentencepiece(tokenizer, vocab_size)
-    backend = "unknown"
-    if tok_json and (tok_json.get("model") or {}).get("merges"):
+    backend_name = "unknown"
+    backend_id = BACKEND_MERGE_LITERAL
+    tok_class = type(tokenizer).__name__.lower()
+    # GPT-2 byte-level BPE (SmolLM, GPT2Tokenizer, etc.)
+    is_gpt2_byte = (
+        "gpt2" in tok_class
+        or getattr(tokenizer, "is_fast", False)
+        and tok_json is not None
+        and (tok_json.get("model") or {}).get("type", "").lower() == "bpe"
+        and b"\xc4\x8a" in set(vocab)  # Ċ newline stand-in
+        and "Ġ".encode("utf-8") in set(vocab)
+    )
+    # Prefer explicit class / newline stand-in for byte-level.
+    if "gpt2" in tok_class or (
+        "Ġ".encode("utf-8") in piece_to_id and b"\xc4\x8a" in piece_to_id
+        and tok_json is not None and (tok_json.get("model") or {}).get("merges")
+    ):
+        is_gpt2_byte = True
+
+    if is_gpt2_byte and tok_json and (tok_json.get("model") or {}).get("merges"):
         merges = _merges_from_tokenizer_json(tok_json, piece_to_id)
-        backend = "hf_bpe_merges"
+        backend_name = "gpt2_byte_bpe"
+        backend_id = BACKEND_GPT2_BYTE_BPE
+        scores = None
+    elif tok_json and (tok_json.get("model") or {}).get("merges") and not is_gpt2_byte:
+        merges = _merges_from_tokenizer_json(tok_json, piece_to_id)
+        # Llama SPM exported as BPE in tokenizer.json still uses ▁
+        if "▁".encode("utf-8") in piece_to_id and b"\xc4\x8a" not in piece_to_id:
+            backend_name = "hf_bpe_merges"
+            backend_id = BACKEND_MERGE_LITERAL
+        elif "Ġ".encode("utf-8") in piece_to_id and b"\xc4\x8a" in piece_to_id:
+            backend_name = "gpt2_byte_bpe"
+            backend_id = BACKEND_GPT2_BYTE_BPE
+        else:
+            backend_name = "hf_bpe_merges"
+            backend_id = BACKEND_MERGE_LITERAL
         scores = None
     elif scores is not None:
-        backend = "sentencepiece_scores"
+        backend_name = "sentencepiece_scores"
+        backend_id = BACKEND_SCORE_BPE
         merges = []
     else:
-        # Last resort: rank scores by token id so runtime can use score BPE weakly.
-        backend = "fallback_id_scores"
-        scores = [float(-i) for i in range(vocab_size)]
-        merges = []
-        print(
-            "warning: no merges/spm scores found; using fallback id scores (encode parity may be weak)",
-            file=sys.stderr,
+        raise SystemExit(
+            "Unable to export a supported tokenizer backend for this model "
+            "(need GPT-2 byte BPE merges, HF BPE merges, or SentencePiece scores)."
         )
 
     space_marker = _detect_space_marker(vocab)
-    add_dummy = _infer_add_dummy_prefix(tokenizer, vocab, merges, scores)
+    add_dummy = False if backend_id == BACKEND_GPT2_BYTE_BPE else _infer_add_dummy_prefix(
+        tokenizer, vocab, merges, scores
+    )
     bos = int(getattr(tokenizer, "bos_token_id", None) or getattr(cfg, "bos_token_id", 1) or 0)
     eos = int(getattr(tokenizer, "eos_token_id", None) or getattr(cfg, "eos_token_id", 2) or 0)
     unk = int(getattr(tokenizer, "unk_token_id", None) or 0)
+    # GPT-2 / SmolLM often use bos_token_id for a chat control token (e.g. <|im_start|>).
+    # HF encode(text, add_special_tokens=True) may NOT prefix that id for plain text.
+    # Prefer matching plain-text HF encode unless the tokenizer truly auto-inserts BOS.
+    add_bos_default = True
+    if backend_id == BACKEND_GPT2_BYTE_BPE:
+        probe_ids = tokenizer.encode("hello", add_special_tokens=True)
+        add_bos_default = bool(probe_ids and int(probe_ids[0]) == bos and len(probe_ids) > 1)
     pad = getattr(tokenizer, "pad_token_id", None)
     if pad is not None and int(pad) < 0:
         pad = None
@@ -283,6 +371,7 @@ def export_hf(
         layers=layers,
         final_norm=final_norm,
         lm_head=lm_head,
+        rope_layout=ROPE_HALF,
     )
     write_tokenizer(
         tok_out,
@@ -293,6 +382,7 @@ def export_hf(
         add_dummy_prefix=add_dummy,
         merges=merges,
         scores=scores,
+        backend=backend_id,
     )
 
     meta = {
@@ -301,9 +391,9 @@ def export_hf(
         "revision": revision,
         "arch": (getattr(cfg, "architectures", None) or ["LlamaForCausalLM"])[0],
         "chat_family": _infer_chat_family(model_id, tokenizer),
-        "tokenizer_backend": backend,
+        "tokenizer_backend": backend_name,
         "space_marker": space_marker,
-        "add_bos": True,
+        "add_bos": add_bos_default,
         "add_dummy_prefix": add_dummy,
         "vocab_size": vocab_size,
         "bos_token_id": bos,
@@ -317,6 +407,8 @@ def export_hf(
         "n_heads": n_heads,
         "n_kv_heads": n_kv_heads,
         "rope_theta": rope_theta,
+        "rope_type": rope_type,
+        "rope_layout": "half",
         "norm_eps": norm_eps,
         "tie_embeddings": tie,
     }
@@ -328,7 +420,8 @@ def export_hf(
     hf_ids = tokenizer.encode(probe, add_special_tokens=True)
     print(
         f"exported HF {model_id} -> {model_out}, {tok_out}, {meta_path}\n"
-        f"  backend={backend} space_marker={space_marker!r} add_dummy_prefix={add_dummy} "
+        f"  backend={backend_name} rope_theta={rope_theta} rope_layout=half "
+        f"space_marker={space_marker!r} add_dummy_prefix={add_dummy} "
         f"vocab={vocab_size} layers={n_layers} stop_ids={stop_ids}\n"
         f"  hf_encode({probe!r})={hf_ids}"
     )

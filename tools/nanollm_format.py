@@ -10,11 +10,18 @@ from typing import BinaryIO, Iterable
 import numpy as np
 
 NLLM_MAGIC = b"NLLM"
-NLLM_VERSION = 1
+NLLM_VERSION = 2
 NTOK_MAGIC = b"NTOK"
-NTOK_VERSION = 2
+NTOK_VERSION = 3
 MAX_DIMS = 4
 META_VERSION = 1
+# TokenizerBackend
+BACKEND_MERGE_LITERAL = 0
+BACKEND_SCORE_BPE = 1
+BACKEND_GPT2_BYTE_BPE = 2
+# RopeLayout
+ROPE_INTERLEAVED = 0
+ROPE_HALF = 1
 
 
 def transpose_out_in(weight: np.ndarray) -> np.ndarray:
@@ -54,6 +61,7 @@ def write_model(
     layers: list[dict[str, np.ndarray]],
     final_norm: np.ndarray,
     lm_head: np.ndarray | None,
+    rope_layout: int = 0,  # 0=interleaved, 1=half (HF)
 ) -> None:
     if tok_embeddings.shape != (vocab_size, dim):
         raise ValueError(
@@ -84,6 +92,7 @@ def write_model(
                 1 if tie_embeddings else 0,
             )
         )
+        out.write(struct.pack("<B", int(rope_layout) & 0xFF))
         write_tensor(out, tok_embeddings)
         for layer in layers:
             for key in (
@@ -109,6 +118,7 @@ def write_tokenizer(
     add_dummy_prefix: bool,
     merges: Iterable[tuple[int, int]] = (),
     scores: list[float] | None = None,
+    backend: int = BACKEND_MERGE_LITERAL,
 ) -> None:
     merges_list = list(merges)
     if not merges_list and not scores:
@@ -135,6 +145,7 @@ def write_tokenizer(
         out.write(struct.pack("<B", 0 if not scores else 1))
         if scores:
             out.write(np.asarray(scores, dtype=np.float32).tobytes(order="C"))
+        out.write(struct.pack("<B", int(backend) & 0xFF))
 
 
 def _meta_paths(path: Path) -> tuple[Path, Path, Path]:
