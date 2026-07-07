@@ -5,13 +5,28 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <limits>
 #include <string>
+
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#define NANOLLM_HAS_NEON 1
+#else
+#define NANOLLM_HAS_NEON 0
+#endif
+
+#if defined(__AVX2__)
+#include <immintrin.h>
+#define NANOLLM_HAS_AVX2 1
+#else
+#define NANOLLM_HAS_AVX2 0
+#endif
 
 namespace nanollm {
 namespace {
 
 constexpr f32 kQMax = 127.0f;
+constexpr index_t kBlockN = 64;
+constexpr index_t kBlockK = 64;
 
 void require_contiguous_matrix(const Tensor& t, const char* name) {
     if (t.ndim() != 2) {
@@ -20,6 +35,127 @@ void require_contiguous_matrix(const Tensor& t, const char* name) {
     if (!t.is_contiguous()) {
         throw ValueError(std::string(name) + " must be contiguous");
     }
+}
+
+#if NANOLLM_HAS_NEON
+// Load 8 int8 → float32x4_t lo / hi
+inline void load_i8x8_as_f32(const std::int8_t* p, float32x4_t& lo, float32x4_t& hi) {
+    const int8x8_t v = vld1_s8(p);
+    const int16x8_t v16 = vmovl_s8(v);
+    lo = vcvtq_f32_s32(vmovl_s16(vget_low_s16(v16)));
+    hi = vcvtq_f32_s32(vmovl_s16(vget_high_s16(v16)));
+}
+#endif
+
+// Decode hot path: y[N] = scale ⊙ (x[K] @ Q[K,N]).
+void gemv_f32_i8(const f32* x, const std::int8_t* q, const f32* scale, f32* y,
+                 index_t K, index_t N) {
+    std::memset(y, 0, static_cast<std::size_t>(N) * sizeof(f32));
+
+    for (index_t k = 0; k < K; ++k) {
+        const f32 xk = x[k];
+        const std::int8_t* q_row = q + k * N;
+        index_t n = 0;
+
+#if NANOLLM_HAS_NEON
+        const float32x4_t xk_v = vdupq_n_f32(xk);
+        for (; n + 15 < N; n += 16) {
+            float32x4_t q0, q1, q2, q3;
+            load_i8x8_as_f32(q_row + n, q0, q1);
+            load_i8x8_as_f32(q_row + n + 8, q2, q3);
+            float32x4_t y0 = vld1q_f32(y + n);
+            float32x4_t y1 = vld1q_f32(y + n + 4);
+            float32x4_t y2 = vld1q_f32(y + n + 8);
+            float32x4_t y3 = vld1q_f32(y + n + 12);
+            y0 = vmlaq_f32(y0, xk_v, q0);
+            y1 = vmlaq_f32(y1, xk_v, q1);
+            y2 = vmlaq_f32(y2, xk_v, q2);
+            y3 = vmlaq_f32(y3, xk_v, q3);
+            vst1q_f32(y + n, y0);
+            vst1q_f32(y + n + 4, y1);
+            vst1q_f32(y + n + 8, y2);
+            vst1q_f32(y + n + 12, y3);
+        }
+#elif NANOLLM_HAS_AVX2
+        const __m256 xk_v = _mm256_set1_ps(xk);
+        for (; n + 15 < N; n += 16) {
+            // Load 16 int8, sign-extend to 32-bit ints, convert to float.
+            __m128i q8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q_row + n));
+            __m256i q32_lo = _mm256_cvtepi8_epi32(q8);
+            __m256i q32_hi = _mm256_cvtepi8_epi32(_mm_srli_si128(q8, 8));
+            __m256 y_lo = _mm256_loadu_ps(y + n);
+            __m256 y_hi = _mm256_loadu_ps(y + n + 8);
+            y_lo = _mm256_fmadd_ps(xk_v, _mm256_cvtepi32_ps(q32_lo), y_lo);
+            y_hi = _mm256_fmadd_ps(xk_v, _mm256_cvtepi32_ps(q32_hi), y_hi);
+            _mm256_storeu_ps(y + n, y_lo);
+            _mm256_storeu_ps(y + n + 8, y_hi);
+        }
+#endif
+        for (; n + 7 < N; n += 8) {
+            y[n] += xk * static_cast<f32>(q_row[n]);
+            y[n + 1] += xk * static_cast<f32>(q_row[n + 1]);
+            y[n + 2] += xk * static_cast<f32>(q_row[n + 2]);
+            y[n + 3] += xk * static_cast<f32>(q_row[n + 3]);
+            y[n + 4] += xk * static_cast<f32>(q_row[n + 4]);
+            y[n + 5] += xk * static_cast<f32>(q_row[n + 5]);
+            y[n + 6] += xk * static_cast<f32>(q_row[n + 6]);
+            y[n + 7] += xk * static_cast<f32>(q_row[n + 7]);
+        }
+        for (; n < N; ++n) {
+            y[n] += xk * static_cast<f32>(q_row[n]);
+        }
+    }
+
+    // Apply scales.
+    index_t n = 0;
+#if NANOLLM_HAS_NEON
+    for (; n + 15 < N; n += 16) {
+        float32x4_t y0 = vld1q_f32(y + n);
+        float32x4_t y1 = vld1q_f32(y + n + 4);
+        float32x4_t y2 = vld1q_f32(y + n + 8);
+        float32x4_t y3 = vld1q_f32(y + n + 12);
+        y0 = vmulq_f32(y0, vld1q_f32(scale + n));
+        y1 = vmulq_f32(y1, vld1q_f32(scale + n + 4));
+        y2 = vmulq_f32(y2, vld1q_f32(scale + n + 8));
+        y3 = vmulq_f32(y3, vld1q_f32(scale + n + 12));
+        vst1q_f32(y + n, y0);
+        vst1q_f32(y + n + 4, y1);
+        vst1q_f32(y + n + 8, y2);
+        vst1q_f32(y + n + 12, y3);
+    }
+#elif NANOLLM_HAS_AVX2
+    for (; n + 15 < N; n += 16) {
+        __m256 y_lo = _mm256_loadu_ps(y + n);
+        __m256 y_hi = _mm256_loadu_ps(y + n + 8);
+        y_lo = _mm256_mul_ps(y_lo, _mm256_loadu_ps(scale + n));
+        y_hi = _mm256_mul_ps(y_hi, _mm256_loadu_ps(scale + n + 8));
+        _mm256_storeu_ps(y + n, y_lo);
+        _mm256_storeu_ps(y + n + 8, y_hi);
+    }
+#endif
+    for (; n + 7 < N; n += 8) {
+        y[n] *= scale[n];
+        y[n + 1] *= scale[n + 1];
+        y[n + 2] *= scale[n + 2];
+        y[n + 3] *= scale[n + 3];
+        y[n + 4] *= scale[n + 4];
+        y[n + 5] *= scale[n + 5];
+        y[n + 6] *= scale[n + 6];
+        y[n + 7] *= scale[n + 7];
+    }
+    for (; n < N; ++n) {
+        y[n] *= scale[n];
+    }
+}
+
+void gemm_f32_i8_blocked(const f32* a, const std::int8_t* q, const f32* scale, f32* c,
+                         index_t M, index_t N, index_t K) {
+    // Row-wise gemv reuses the optimized path (M is small outside rare batch use).
+    for (index_t m = 0; m < M; ++m) {
+        gemv_f32_i8(a + m * K, q, scale, c + m * N, K, N);
+    }
+    (void)kBlockN;
+    (void)kBlockK;
 }
 
 }  // namespace
@@ -63,7 +199,6 @@ QuantMatrix quantize_matrix_per_column(const Tensor& w_f32) {
         for (index_t k = 0; k < K; ++k) {
             max_abs = std::max(max_abs, std::fabs(w[k * N + n]));
         }
-        // scale = max/127 so q fits in int8; zero column stays zero.
         const f32 scale = (max_abs == 0.0f) ? 0.0f : (max_abs / kQMax);
         qm.scale[static_cast<std::size_t>(n)] = scale;
         if (scale == 0.0f) {
@@ -72,7 +207,6 @@ QuantMatrix quantize_matrix_per_column(const Tensor& w_f32) {
         const f32 inv = 1.0f / scale;
         for (index_t k = 0; k < K; ++k) {
             const f32 v = w[k * N + n] * inv;
-            // Round-to-nearest, ties away from zero via std::round; clamp to [-127,127].
             f32 r = std::round(v);
             if (r > kQMax) r = kQMax;
             if (r < -kQMax) r = -kQMax;
@@ -137,18 +271,11 @@ void matmul_f32_i8(const Tensor& a, const QuantMatrix& b, Tensor& out) {
     const f32* S = b.scale.data();
     f32* O = out.data();
 
-    // y[m,n] = scale[n] * sum_k A[m,k] * Q[k,n]
-    for (index_t m = 0; m < M; ++m) {
-        const f32* a_row = A + m * K;
-        f32* o_row = O + m * N;
-        for (index_t n = 0; n < N; ++n) {
-            f32 acc = 0.0f;
-            for (index_t k = 0; k < K; ++k) {
-                acc += a_row[k] * static_cast<f32>(Q[k * N + n]);
-            }
-            o_row[n] = acc * S[n];
-        }
+    if (M == 1) {
+        gemv_f32_i8(A, Q, S, O, K, N);
+        return;
     }
+    gemm_f32_i8_blocked(A, Q, S, O, M, N, K);
 }
 
 Tensor matmul_f32_i8(const Tensor& a, const QuantMatrix& b) {
@@ -165,7 +292,6 @@ void linear_i8(const Tensor& x_vec, const QuantMatrix& weight, Tensor& out_vec) 
     if (!out_vec.is_contiguous()) {
         throw ValueError("linear_i8 output must be contiguous");
     }
-    // Accept [K] or [1,K]
     Tensor x_row;
     if (x_vec.ndim() == 1) {
         if (x_vec.size(0) != weight.rows) {
