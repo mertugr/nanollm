@@ -136,8 +136,8 @@ void attention_decode(const Tensor& x,
     Tensor q_heads = scratch.q.view({n_heads, head_dim});
     Tensor k_heads = scratch.k.view({n_kv_heads, head_dim});
     Tensor v_heads = scratch.v.view({n_kv_heads, head_dim});
-    rope_inplace(q_heads, pos, config.rope_theta, config.rope_layout);
-    rope_inplace(k_heads, pos, config.rope_theta, config.rope_layout);
+    rope_inplace(q_heads, pos, config, /*seq_len=*/pos + 1);
+    rope_inplace(k_heads, pos, config, /*seq_len=*/pos + 1);
     cache.write(layer, pos, k_heads, v_heads);
 
     const Tensor k_all = cache.k_upto(layer, pos);
@@ -258,8 +258,8 @@ void attention_decode(const Tensor& x,
     Tensor q_heads = scratch.q.view({n_heads, head_dim});
     Tensor k_heads = scratch.k.view({n_kv_heads, head_dim});
     Tensor v_heads = scratch.v.view({n_kv_heads, head_dim});
-    rope_inplace(q_heads, pos, config.rope_theta, config.rope_layout);
-    rope_inplace(k_heads, pos, config.rope_theta, config.rope_layout);
+    rope_inplace(q_heads, pos, config, /*seq_len=*/pos + 1);
+    rope_inplace(k_heads, pos, config, /*seq_len=*/pos + 1);
     cache.write(layer, pos, k_heads, v_heads);
 
     const Tensor k_all = cache.k_upto(layer, pos);
@@ -379,8 +379,8 @@ void attention_decode(const Tensor& x,
     Tensor q_heads = scratch.q.view({n_heads, head_dim});
     Tensor k_heads = scratch.k.view({n_kv_heads, head_dim});
     Tensor v_heads = scratch.v.view({n_kv_heads, head_dim});
-    rope_inplace(q_heads, pos, config.rope_theta, config.rope_layout);
-    rope_inplace(k_heads, pos, config.rope_theta, config.rope_layout);
+    rope_inplace(q_heads, pos, config, /*seq_len=*/pos + 1);
+    rope_inplace(k_heads, pos, config, /*seq_len=*/pos + 1);
     cache.write(layer, pos, k_heads, v_heads);
 
     const Tensor k_all = cache.k_upto(layer, pos);

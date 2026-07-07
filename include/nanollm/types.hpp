@@ -166,6 +166,29 @@ enum class RopeLayout : std::uint8_t {
     Half = 1,
 };
 
+// HF-style rope_scaling.type (transformers.modeling_rope_utils).
+enum class RopeScalingType : std::uint8_t {
+    Default = 0,  // plain base theta
+    Linear = 1,   // inv_freq /= factor
+    Dynamic = 2,  // NTK-aware dynamic base (seq-length dependent)
+    Yarn = 3,     // YaRN NTK-by-parts + attention_factor on cos/sin
+};
+
+// Parameters for non-default RoPE scaling. Unused fields are ignored for Default.
+struct RopeScaling {
+    RopeScalingType type = RopeScalingType::Default;
+    f32 factor = 1.0f;
+    // Pretrain context used by YaRN (and as dynamic floor via context_len).
+    index_t original_max_position_embeddings = 0;
+    f32 beta_fast = 32.0f;
+    f32 beta_slow = 1.0f;
+    // 0 => compute via YaRN mscale heuristic from factor.
+    f32 attention_factor = 0.0f;
+    f32 mscale = 0.0f;          // 0 => unused
+    f32 mscale_all_dim = 0.0f;  // 0 => unused
+    bool yarn_truncate = true;
+};
+
 // Llama-style model hyperparameters. Populated in later phases when loading weights.
 struct ModelConfig {
     index_t dim = 0;
@@ -174,7 +197,7 @@ struct ModelConfig {
     index_t n_kv_heads = 0;
     index_t vocab_size = 0;
     index_t ffn_dim = 0;
-    index_t context_len = 0;
+    index_t context_len = 0;  // max_position_embeddings
     f32 rope_theta = 10000.0f;
     f32 norm_eps = 1e-5f;
     index_t bos_token_id = 1;
@@ -184,6 +207,7 @@ struct ModelConfig {
     RopeLayout rope_layout = RopeLayout::Interleaved;
     // Qwen2 etc.: bias on q/k/v projections (not o_proj).
     bool has_qkv_bias = false;
+    RopeScaling rope_scaling{};
 
     index_t head_dim() const {
         if (n_heads <= 0) {

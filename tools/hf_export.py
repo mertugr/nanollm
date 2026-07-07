@@ -299,12 +299,30 @@ def export_hf(
     context_len = int(getattr(cfg, "max_position_embeddings", 2048))
     rope_theta = resolve_rope_theta(cfg)
     rope_type = resolve_rope_type(cfg)
-    if rope_type not in ("default", "none", ""):
+    rope_type_l = (rope_type or "default").lower()
+    if rope_type_l in ("none", ""):
+        rope_type_l = "default"
+    rope_type_map = {"default": 0, "linear": 1, "dynamic": 2, "yarn": 3}
+    if rope_type_l not in rope_type_map:
         raise SystemExit(
-            f"Unsupported rope_type={rope_type!r}. nanollm currently implements only "
-            f"default half-split RoPE (no YaRN/dynamic/linear scaling types). "
-            f"Refuse to export a silently-wrong checkpoint (C-2)."
+            f"Unsupported rope_type={rope_type!r}. Supported: default, linear, dynamic, yarn."
         )
+    rope_scaling_type = rope_type_map[rope_type_l]
+    scaling = getattr(cfg, "rope_scaling", None) or {}
+    if not isinstance(scaling, dict):
+        scaling = {}
+    rope_scaling_factor = float(scaling.get("factor") or 1.0)
+    rope_original_max = int(
+        scaling.get("original_max_position_embeddings")
+        or getattr(cfg, "max_position_embeddings", 0)
+        or 0
+    )
+    rope_beta_fast = float(scaling.get("beta_fast") or 32.0)
+    rope_beta_slow = float(scaling.get("beta_slow") or 1.0)
+    rope_attention_factor = float(scaling.get("attention_factor") or 0.0)
+    rope_mscale = float(scaling.get("mscale") or 0.0)
+    rope_mscale_all_dim = float(scaling.get("mscale_all_dim") or 0.0)
+    rope_yarn_truncate = bool(scaling.get("truncate", True))
     norm_eps = float(getattr(cfg, "rms_norm_eps", 1e-5))
     tie = bool(getattr(cfg, "tie_word_embeddings", False))
     if not tie and "lm_head.weight" not in state:
@@ -436,6 +454,15 @@ def export_hf(
         lm_head=lm_head,
         rope_layout=ROPE_HALF,
         has_qkv_bias=has_qkv_bias,
+        rope_scaling_type=rope_scaling_type,
+        rope_scaling_factor=rope_scaling_factor,
+        rope_original_max_pos=rope_original_max,
+        rope_beta_fast=rope_beta_fast,
+        rope_beta_slow=rope_beta_slow,
+        rope_attention_factor=rope_attention_factor,
+        rope_mscale=rope_mscale,
+        rope_mscale_all_dim=rope_mscale_all_dim,
+        rope_yarn_truncate=rope_yarn_truncate,
     )
     write_tokenizer(
         tok_out,
@@ -477,6 +504,12 @@ def export_hf(
         "norm_eps": norm_eps,
         "tie_embeddings": tie,
         "has_qkv_bias": has_qkv_bias,
+        "rope_scaling_type": rope_type_l,
+        "rope_scaling_factor": rope_scaling_factor,
+        "rope_original_max_position_embeddings": rope_original_max,
+        "rope_beta_fast": rope_beta_fast,
+        "rope_beta_slow": rope_beta_slow,
+        "rope_attention_factor": rope_attention_factor,
     }
     meta_path = meta_out or model_out.with_suffix(".meta.json")
     write_meta(meta_path, meta)

@@ -124,14 +124,49 @@ f32 silu_scalar(f32 v) {
     return v * sig;
 }
 
-void apply_rope_interleaved(f32* x, index_t head_dim, index_t pos, f32 theta) {
-    // Meta / llama2.c: rotate pairs (0,1), (2,3), ...
-    const f32 inv_dim = 1.0f / static_cast<f32>(head_dim);
-    for (index_t i = 0; i < head_dim; i += 2) {
-        const f32 freq = 1.0f / std::pow(theta, static_cast<f32>(i) * inv_dim);
-        const f32 angle = static_cast<f32>(pos) * freq;
-        const f32 c = std::cos(angle);
-        const f32 s = std::sin(angle);
+
+f32 yarn_get_mscale(f32 scale, f32 mscale) {
+    if (scale <= 1.0f) return 1.0f;
+    return 0.1f * mscale * std::log(scale) + 1.0f;
+}
+
+f32 yarn_find_correction_dim(f32 num_rotations, index_t dim, f32 base, index_t max_pos) {
+    constexpr f32 kPi = 3.14159265358979323846f;
+    return (static_cast<f32>(dim) *
+            std::log(static_cast<f32>(max_pos) / (num_rotations * 2.0f * kPi))) /
+           (2.0f * std::log(base));
+}
+
+void yarn_find_correction_range(f32 low_rot, f32 high_rot, index_t dim, f32 base, index_t max_pos,
+                                bool truncate, f32& low_out, f32& high_out) {
+    f32 low = yarn_find_correction_dim(low_rot, dim, base, max_pos);
+    f32 high = yarn_find_correction_dim(high_rot, dim, base, max_pos);
+    if (truncate) {
+        low = std::floor(low);
+        high = std::ceil(high);
+    }
+    low_out = std::max(low, 0.0f);
+    high_out = std::min(high, static_cast<f32>(dim - 1));
+}
+
+f32 yarn_linear_ramp(f32 min_v, f32 max_v, index_t i) {
+    if (min_v == max_v) max_v += 0.001f;
+    const f32 t = (static_cast<f32>(i) - min_v) / (max_v - min_v);
+    if (t < 0.0f) return 0.0f;
+    if (t > 1.0f) return 1.0f;
+    return t;
+}
+
+constexpr index_t kRopeMaxHeadDim = 512;
+
+void apply_rope_interleaved_freqs(f32* x, index_t head_dim, index_t pos, const f32* inv_freq,
+                                  f32 attention_factor) {
+    const index_t half_pairs = head_dim / 2;
+    for (index_t j = 0; j < half_pairs; ++j) {
+        const index_t i = 2 * j;
+        const f32 angle = static_cast<f32>(pos) * inv_freq[j];
+        const f32 c = std::cos(angle) * attention_factor;
+        const f32 s = std::sin(angle) * attention_factor;
         const f32 x0 = x[i];
         const f32 x1 = x[i + 1];
         x[i] = x0 * c - x1 * s;
@@ -139,38 +174,34 @@ void apply_rope_interleaved(f32* x, index_t head_dim, index_t pos, f32 theta) {
     }
 }
 
-void apply_rope_half(f32* x, index_t head_dim, index_t pos, f32 theta) {
-    // Hugging Face Llama: rotate_half on (i, i+d/2) with freqs for arange(0,d,2)/d.
-    // Use a stack buffer — head_dim is small (typically 64–256). Avoids per-head heap (C-7).
-    constexpr index_t kMaxHeadDim = 512;
-    if (head_dim > kMaxHeadDim) {
-        throw ValueError("apply_rope_half head_dim exceeds stack buffer (512); increase kMaxHeadDim");
+void apply_rope_half_freqs(f32* x, index_t head_dim, index_t pos, const f32* inv_freq,
+                           f32 attention_factor) {
+    if (head_dim > kRopeMaxHeadDim) {
+        throw ValueError("apply_rope_half head_dim exceeds stack buffer (512)");
     }
     const index_t half = head_dim / 2;
-    const f32 inv_dim = 1.0f / static_cast<f32>(head_dim);
-    f32 orig[kMaxHeadDim];
+    f32 orig[kRopeMaxHeadDim];
     std::memcpy(orig, x, static_cast<std::size_t>(head_dim) * sizeof(f32));
     for (index_t i = 0; i < half; ++i) {
-        const f32 freq = 1.0f / std::pow(theta, static_cast<f32>(2 * i) * inv_dim);
-        const f32 angle = static_cast<f32>(pos) * freq;
-        const f32 c = std::cos(angle);
-        const f32 s = std::sin(angle);
+        const f32 angle = static_cast<f32>(pos) * inv_freq[i];
+        const f32 c = std::cos(angle) * attention_factor;
+        const f32 s = std::sin(angle) * attention_factor;
         const f32 x1 = orig[static_cast<std::size_t>(i)];
         const f32 x2 = orig[static_cast<std::size_t>(i + half)];
-        // q * cos + rotate_half(q) * sin, rotate_half = cat(-x2, x1)
         x[i] = x1 * c + (-x2) * s;
         x[i + half] = x2 * c + x1 * s;
     }
 }
 
-void apply_rope_vector(f32* x, index_t head_dim, index_t pos, f32 theta, RopeLayout layout) {
+void apply_rope_vector(f32* x, index_t head_dim, index_t pos, const f32* inv_freq, f32 attention_factor,
+                       RopeLayout layout) {
     if (head_dim % 2 != 0) {
         throw ValueError("RoPE head_dim must be even");
     }
     if (layout == RopeLayout::Half) {
-        apply_rope_half(x, head_dim, pos, theta);
+        apply_rope_half_freqs(x, head_dim, pos, inv_freq, attention_factor);
     } else {
-        apply_rope_interleaved(x, head_dim, pos, theta);
+        apply_rope_interleaved_freqs(x, head_dim, pos, inv_freq, attention_factor);
     }
 }
 
@@ -323,7 +354,106 @@ Tensor silu(const Tensor& x) {
 
 void silu_inplace(Tensor& x) { silu(x, x); }
 
-void rope_inplace(Tensor& x, index_t pos, f32 theta, RopeLayout layout) {
+
+void compute_rope_inv_freq(f32* inv_freq,
+                           index_t head_dim,
+                           f32 rope_theta,
+                           const RopeScaling& scaling,
+                           index_t max_position_embeddings,
+                           index_t seq_len,
+                           f32* attention_factor_out) {
+    if (head_dim < 2 || head_dim % 2 != 0) {
+        throw ValueError("head_dim must be even and >= 2 for RoPE");
+    }
+    if (!(rope_theta > 0.0f)) {
+        throw ValueError("rope_theta must be positive");
+    }
+    const index_t dim = head_dim;
+    const index_t n_freq = dim / 2;
+    f32 attention_factor = 1.0f;
+
+    auto fill_default = [&](f32 base) {
+        for (index_t j = 0; j < n_freq; ++j) {
+            inv_freq[j] = 1.0f / std::pow(base, static_cast<f32>(2 * j) / static_cast<f32>(dim));
+        }
+    };
+
+    if (scaling.type == RopeScalingType::Default) {
+        fill_default(rope_theta);
+        if (attention_factor_out) *attention_factor_out = 1.0f;
+        return;
+    }
+
+    if (scaling.type == RopeScalingType::Linear) {
+        const f32 factor = scaling.factor > 0.0f ? scaling.factor : 1.0f;
+        fill_default(rope_theta);
+        for (index_t j = 0; j < n_freq; ++j) inv_freq[j] /= factor;
+        if (attention_factor_out) *attention_factor_out = 1.0f;
+        return;
+    }
+
+    if (scaling.type == RopeScalingType::Dynamic) {
+        if (max_position_embeddings <= 0) {
+            throw ValueError("dynamic RoPE requires max_position_embeddings (context_len) > 0");
+        }
+        const f32 factor = scaling.factor > 0.0f ? scaling.factor : 1.0f;
+        index_t sl = seq_len > 0 ? seq_len : max_position_embeddings;
+        if (sl < max_position_embeddings) sl = max_position_embeddings;
+        const f32 dim_f = static_cast<f32>(dim);
+        const f32 scale =
+            (factor * static_cast<f32>(sl) / static_cast<f32>(max_position_embeddings)) - (factor - 1.0f);
+        const f32 base = rope_theta * std::pow(std::max(scale, 1e-12f), dim_f / (dim_f - 2.0f));
+        fill_default(base);
+        if (attention_factor_out) *attention_factor_out = 1.0f;
+        return;
+    }
+
+    if (scaling.type == RopeScalingType::Yarn) {
+        const index_t orig_max = scaling.original_max_position_embeddings > 0
+                                     ? scaling.original_max_position_embeddings
+                                     : max_position_embeddings;
+        if (orig_max <= 0) {
+            throw ValueError("YaRN requires original_max_position_embeddings or context_len");
+        }
+        f32 factor = scaling.factor;
+        if (!(factor > 0.0f) && max_position_embeddings > 0) {
+            factor = static_cast<f32>(max_position_embeddings) / static_cast<f32>(orig_max);
+        }
+        if (!(factor > 0.0f)) factor = 1.0f;
+
+        if (scaling.attention_factor > 0.0f) {
+            attention_factor = scaling.attention_factor;
+        } else if (scaling.mscale > 0.0f && scaling.mscale_all_dim > 0.0f) {
+            attention_factor = yarn_get_mscale(factor, scaling.mscale) /
+                               yarn_get_mscale(factor, scaling.mscale_all_dim);
+        } else {
+            attention_factor = yarn_get_mscale(factor, 1.0f);
+        }
+
+        const f32 beta_fast = scaling.beta_fast > 0.0f ? scaling.beta_fast : 32.0f;
+        const f32 beta_slow = scaling.beta_slow > 0.0f ? scaling.beta_slow : 1.0f;
+        f32 low = 0.0f, high = 0.0f;
+        yarn_find_correction_range(beta_fast, beta_slow, dim, rope_theta, orig_max, scaling.yarn_truncate,
+                                   low, high);
+
+        for (index_t j = 0; j < n_freq; ++j) {
+            const f32 pos_freq =
+                std::pow(rope_theta, static_cast<f32>(2 * j) / static_cast<f32>(dim));
+            const f32 inv_ext = 1.0f / pos_freq;
+            const f32 inv_int = 1.0f / (factor * pos_freq);
+            const f32 ramp = yarn_linear_ramp(low, high, j);
+            const f32 inv_ext_factor = 1.0f - ramp;
+            inv_freq[j] = inv_int * (1.0f - inv_ext_factor) + inv_ext * inv_ext_factor;
+        }
+        if (attention_factor_out) *attention_factor_out = attention_factor;
+        return;
+    }
+
+    throw ValueError("unsupported RopeScalingType");
+}
+
+void rope_inplace(Tensor& x, index_t pos, f32 theta, RopeLayout layout, const RopeScaling& scaling,
+                  index_t max_position_embeddings, index_t seq_len) {
     if (x.ndim() < 1 || x.ndim() > 3) {
         throw ShapeError("rope expects rank 1, 2, or 3");
     }
@@ -339,13 +469,21 @@ void rope_inplace(Tensor& x, index_t pos, f32 theta, RopeLayout layout) {
     if (head_dim % 2 != 0) {
         throw ValueError("RoPE last dimension must be even");
     }
+    if (head_dim / 2 > kRopeMaxHeadDim / 2) {
+        throw ValueError("head_dim too large for inv_freq buffer");
+    }
+
+    f32 inv_freq[kRopeMaxHeadDim / 2];
+    f32 attention_factor = 1.0f;
+    compute_rope_inv_freq(inv_freq, head_dim, theta, scaling, max_position_embeddings, seq_len,
+                          &attention_factor);
 
     if (cont.ndim() == 1) {
-        apply_rope_vector(cont.data(), head_dim, pos, theta, layout);
+        apply_rope_vector(cont.data(), head_dim, pos, inv_freq, attention_factor, layout);
     } else if (cont.ndim() == 2) {
         const index_t n_heads = cont.size(0);
         for (index_t h = 0; h < n_heads; ++h) {
-            apply_rope_vector(cont.data() + h * head_dim, head_dim, pos, theta, layout);
+            apply_rope_vector(cont.data() + h * head_dim, head_dim, pos, inv_freq, attention_factor, layout);
         }
     } else {
         const index_t seq = cont.size(0);
@@ -353,7 +491,7 @@ void rope_inplace(Tensor& x, index_t pos, f32 theta, RopeLayout layout) {
         for (index_t t = 0; t < seq; ++t) {
             for (index_t h = 0; h < n_heads; ++h) {
                 f32* row = cont.data() + (t * n_heads + h) * head_dim;
-                apply_rope_vector(row, head_dim, pos + t, theta, layout);
+                apply_rope_vector(row, head_dim, pos + t, inv_freq, attention_factor, layout);
             }
         }
     }
@@ -365,9 +503,22 @@ void rope_inplace(Tensor& x, index_t pos, f32 theta, RopeLayout layout) {
     }
 }
 
-Tensor rope(const Tensor& x, index_t pos, f32 theta, RopeLayout layout) {
+Tensor rope(const Tensor& x, index_t pos, f32 theta, RopeLayout layout, const RopeScaling& scaling,
+            index_t max_position_embeddings, index_t seq_len) {
     Tensor out = x.contiguous().clone();
-    rope_inplace(out, pos, theta, layout);
+    rope_inplace(out, pos, theta, layout, scaling, max_position_embeddings, seq_len);
+    return out;
+}
+
+void rope_inplace(Tensor& x, index_t pos, const ModelConfig& config, index_t seq_len) {
+    const index_t sl = seq_len > 0 ? seq_len : (pos + 1);
+    rope_inplace(x, pos, config.rope_theta, config.rope_layout, config.rope_scaling, config.context_len,
+                 sl);
+}
+
+Tensor rope(const Tensor& x, index_t pos, const ModelConfig& config, index_t seq_len) {
+    Tensor out = x.contiguous().clone();
+    rope_inplace(out, pos, config, seq_len);
     return out;
 }
 
