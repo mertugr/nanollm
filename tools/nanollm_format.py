@@ -12,7 +12,7 @@ import numpy as np
 NLLM_MAGIC = b"NLLM"
 NLLM_VERSION = 2
 NTOK_MAGIC = b"NTOK"
-NTOK_VERSION = 3
+NTOK_VERSION = 4
 MAX_DIMS = 4
 META_VERSION = 1
 # TokenizerBackend
@@ -119,12 +119,35 @@ def write_tokenizer(
     merges: Iterable[tuple[int, int]] = (),
     scores: list[float] | None = None,
     backend: int = BACKEND_MERGE_LITERAL,
+    special_ids: Iterable[int] | None = None,
 ) -> None:
     merges_list = list(merges)
     if not merges_list and not scores:
         raise ValueError("tokenizer export requires merges or scores")
     if scores is not None and len(scores) != len(vocab):
         raise ValueError("scores length must match vocab")
+    # Default specials: bos/eos/unk + known control pieces + angle-bracket controls.
+    if special_ids is None:
+        specials = {int(bos_id), int(eos_id), int(unk_id)}
+        known = {
+            b"<pad>", b"<unk>", b"<s>", b"</s>",
+            b"<|begin_of_text|>", b"<|end_of_text|>",
+            b"<|im_start|>", b"<|im_end|>", b"<|eot_id|>",
+            b"<|start_header_id|>", b"<|end_header_id|>",
+        }
+        for i, piece in enumerate(vocab):
+            if piece in known:
+                specials.add(i)
+            elif (
+                len(piece) >= 3
+                and piece[:1] == b"<"
+                and piece[-1:] == b">"
+                and not (piece.startswith(b"<0x") and len(piece) == 6)
+            ):
+                specials.add(i)
+        special_ids_list = sorted(specials)
+    else:
+        special_ids_list = sorted({int(x) for x in special_ids})
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("wb") as out:
         out.write(NTOK_MAGIC)
@@ -146,6 +169,10 @@ def write_tokenizer(
         if scores:
             out.write(np.asarray(scores, dtype=np.float32).tobytes(order="C"))
         out.write(struct.pack("<B", int(backend) & 0xFF))
+        # v4 special id list
+        out.write(struct.pack("<I", len(special_ids_list)))
+        for sid in special_ids_list:
+            out.write(struct.pack("<q", int(sid)))
 
 
 def _meta_paths(path: Path) -> tuple[Path, Path, Path]:
@@ -175,7 +202,7 @@ def write_meta(path: Path, meta: dict) -> None:
     for key in (
         "source", "model_id", "arch", "chat_family", "tokenizer_backend",
         "add_bos", "add_dummy_prefix", "vocab_size", "bos_token_id", "eos_token_id",
-        "unk_token_id", "pad_token_id",
+        "unk_token_id", "pad_token_id", "rope_layout",
     ):
         if key in meta and meta[key] is not None:
             val = meta[key]
@@ -184,6 +211,9 @@ def write_meta(path: Path, meta: dict) -> None:
             lines.append(f"{key}={val}")
     stops = meta.get("stop_token_ids") or []
     lines.append("stop_token_ids=" + ",".join(str(int(x)) for x in stops))
+    specials = meta.get("special_token_ids") or []
+    if specials:
+        lines.append("special_token_ids=" + ",".join(str(int(x)) for x in specials))
     lines.append("has_chat_template=1" if meta.get("chat_template") else "has_chat_template=0")
     txt_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     if meta.get("chat_template"):

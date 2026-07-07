@@ -85,8 +85,7 @@ void attention_decode(const Tensor& x,
                       KVCache& cache,
                       ForwardScratch& scratch,
                       Tensor& out) {
-    validate_model_config(config);
-    weights.validate(config);
+    // Config/weights validated at LlamaModel construction / load (C-5).
     const index_t dim = config.dim;
     const index_t head_dim = config.head_dim();
     const index_t n_heads = config.n_heads;
@@ -162,8 +161,7 @@ void swiglu_ffn(const Tensor& x,
                 const ModelConfig& config,
                 ForwardScratch& scratch,
                 Tensor& out) {
-    validate_model_config(config);
-    weights.validate(config);
+    // Config/weights validated at LlamaModel construction / load (C-5).
     const index_t dim = config.dim;
     if (out.shape() != Shape{dim} || !out.is_contiguous()) {
         out = Tensor::empty({dim});

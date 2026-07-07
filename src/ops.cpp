@@ -141,11 +141,15 @@ void apply_rope_interleaved(f32* x, index_t head_dim, index_t pos, f32 theta) {
 
 void apply_rope_half(f32* x, index_t head_dim, index_t pos, f32 theta) {
     // Hugging Face Llama: rotate_half on (i, i+d/2) with freqs for arange(0,d,2)/d.
+    // Use a stack buffer — head_dim is small (typically 64–256). Avoids per-head heap (C-7).
+    constexpr index_t kMaxHeadDim = 512;
+    if (head_dim > kMaxHeadDim) {
+        throw ValueError("apply_rope_half head_dim exceeds stack buffer (512); increase kMaxHeadDim");
+    }
     const index_t half = head_dim / 2;
     const f32 inv_dim = 1.0f / static_cast<f32>(head_dim);
-    // Temporary buffer for original values.
-    std::vector<f32> orig(static_cast<std::size_t>(head_dim));
-    std::memcpy(orig.data(), x, static_cast<std::size_t>(head_dim) * sizeof(f32));
+    f32 orig[kMaxHeadDim];
+    std::memcpy(orig, x, static_cast<std::size_t>(head_dim) * sizeof(f32));
     for (index_t i = 0; i < half; ++i) {
         const f32 freq = 1.0f / std::pow(theta, static_cast<f32>(2 * i) * inv_dim);
         const f32 angle = static_cast<f32>(pos) * freq;

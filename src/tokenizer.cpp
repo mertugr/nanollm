@@ -1,4 +1,5 @@
 #include "nanollm/tokenizer.hpp"
+#include "nanollm/binary_io.hpp"
 
 #include <algorithm>
 #include <array>
@@ -10,19 +11,21 @@
 namespace nanollm {
 namespace {
 
+constexpr const char* kWhat = "tokenizer file";
 void write_bytes(std::ostream& out, const void* data, std::size_t n) {
-    out.write(static_cast<const char*>(data), static_cast<std::streamsize>(n));
-    if (!out) throw IoError("failed writing tokenizer file");
+    binary_io::write_bytes(out, data, n, kWhat);
 }
 template <typename T>
-void write_pod(std::ostream& out, const T& value) { write_bytes(out, &value, sizeof(T)); }
-
+void write_pod(std::ostream& out, const T& value) {
+    binary_io::write_pod(out, value, kWhat);
+}
 void read_bytes(std::istream& in, void* data, std::size_t n) {
-    in.read(static_cast<char*>(data), static_cast<std::streamsize>(n));
-    if (!in || static_cast<std::size_t>(in.gcount()) != n) throw IoError("failed reading tokenizer file");
+    binary_io::read_bytes(in, data, n, kWhat);
 }
 template <typename T>
-T read_pod(std::istream& in) { T value{}; read_bytes(in, &value, sizeof(T)); return value; }
+T read_pod(std::istream& in) {
+    return binary_io::read_pod<T>(in, kWhat);
+}
 
 std::string byte_token(unsigned char byte) {
     static const char* hex = "0123456789ABCDEF";
@@ -85,13 +88,28 @@ const Gpt2Tables& gpt2_tables() {
 
 std::string detect_space_marker(const std::unordered_map<std::string, index_t>& token_to_id,
                                 TokenizerBackend backend) {
+    // Policy by backend (L2C-2):
+    // - Gpt2ByteBpe: prefer Ġ (GPT-2 bytes_to_unicode space)
+    // - ScoreBpe (llama2.c / SPM scores): prefer ASCII " " when present (run.c), then ▁, then Ġ
+    // - MergeLiteral: prefer ▁, then Ġ, then " "
+    const bool has_sp = token_to_id.find(kSpaceMarkerSentencePiece) != token_to_id.end();
+    const bool has_gpt2 = token_to_id.find(kSpaceMarkerGpt2) != token_to_id.end();
+    const bool has_ascii = token_to_id.find(kSpaceMarkerAscii) != token_to_id.end();
+
     if (backend == TokenizerBackend::Gpt2ByteBpe) {
-        if (token_to_id.find(kSpaceMarkerGpt2) != token_to_id.end()) return kSpaceMarkerGpt2;
-        if (token_to_id.find(" ") != token_to_id.end()) return " ";
+        if (has_gpt2) return kSpaceMarkerGpt2;
+        if (has_ascii) return kSpaceMarkerAscii;
+        if (has_sp) return kSpaceMarkerSentencePiece;
+    } else if (backend == TokenizerBackend::ScoreBpe) {
+        // llama2.c run.c uses str_lookup(" ", vocab) for dummy prefix / spaces.
+        if (has_ascii) return kSpaceMarkerAscii;
+        if (has_sp) return kSpaceMarkerSentencePiece;
+        if (has_gpt2) return kSpaceMarkerGpt2;
+    } else {
+        if (has_sp) return kSpaceMarkerSentencePiece;
+        if (has_gpt2) return kSpaceMarkerGpt2;
+        if (has_ascii) return kSpaceMarkerAscii;
     }
-    if (token_to_id.find(kSpaceMarkerSentencePiece) != token_to_id.end()) return kSpaceMarkerSentencePiece;
-    if (token_to_id.find(kSpaceMarkerGpt2) != token_to_id.end()) return kSpaceMarkerGpt2;
-    if (token_to_id.find(" ") != token_to_id.end()) return " ";
     throw ValueError("tokenizer vocab must include space marker ▁, Ġ, or ' '");
 }
 
@@ -133,6 +151,8 @@ bool is_space_cp(char32_t cp) {
 }
 
 // GPT-2 pretokenizer (approximate HF regex).
+// C-6: letter class is an English-oriented stand-in for \p{L}; full Unicode
+// property tables are intentionally out of scope unless a parity corpus needs them.
 std::vector<std::string> gpt2_pretokenize(const std::string& text) {
     std::vector<std::string> out;
     std::size_t i = 0;
@@ -344,7 +364,53 @@ TokenizerBackend Tokenizer::detect_backend() const {
     throw ValueError("tokenizer requires merges or scores");
 }
 
-void Tokenizer::rebuild_indexes(bool backend_explicit) {
+bool Tokenizer::looks_like_control_piece(const std::string& piece) {
+    if (piece.size() < 3 || piece.front() != '<' || piece.back() != '>') return false;
+    unsigned char byte = 0;
+    if (parse_byte_piece(piece, byte)) return false;
+    return true;
+}
+
+void Tokenizer::rebuild_specials(bool special_ids_explicit, const std::vector<index_t>& explicit_specials) {
+    special_ids_.clear();
+    special_pieces_.clear();
+    if (special_ids_explicit) {
+        for (index_t id : explicit_specials) {
+            if (id < 0 || id >= vocab_size()) throw ValueError("special id out of range");
+            special_ids_.insert(id);
+        }
+    } else {
+        special_ids_.insert(bos_id_);
+        special_ids_.insert(eos_id_);
+        special_ids_.insert(unk_id_);
+        static const char* kKnown[] = {
+            "<pad>", "<unk>", "<s>", "</s>",
+            "<|begin_of_text|>", "<|end_of_text|>",
+            "<|im_start|>", "<|im_end|>", "<|eot_id|>",
+            "<|start_header_id|>", "<|end_header_id|>",
+        };
+        for (const char* name : kKnown) {
+            const auto it = token_to_id_.find(name);
+            if (it != token_to_id_.end()) special_ids_.insert(it->second);
+        }
+        for (std::size_t i = 0; i < vocab_.size(); ++i) {
+            if (looks_like_control_piece(vocab_[i])) {
+                special_ids_.insert(static_cast<index_t>(i));
+            }
+        }
+    }
+    for (index_t id : special_ids_) {
+        const std::string& piece = vocab_[static_cast<std::size_t>(id)];
+        if (piece.size() >= 3 && piece.front() == '<' && piece.back() == '>') {
+            special_pieces_.emplace_back(piece, id);
+        }
+    }
+    std::sort(special_pieces_.begin(), special_pieces_.end(),
+              [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
+}
+
+void Tokenizer::rebuild_indexes(bool backend_explicit, bool special_ids_explicit,
+                                const std::vector<index_t>& explicit_specials) {
     token_to_id_.clear();
     token_to_id_.reserve(vocab_.size());
     for (std::size_t i = 0; i < vocab_.size(); ++i) token_to_id_.emplace(vocab_[i], static_cast<index_t>(i));
@@ -358,6 +424,7 @@ void Tokenizer::rebuild_indexes(bool backend_explicit) {
     if (!backend_explicit) backend_ = detect_backend();
     space_marker_ = detect_space_marker(token_to_id_, backend_);
     if (merges_.empty() && scores_.empty()) throw ValueError("tokenizer requires merges or scores for BPE");
+    rebuild_specials(special_ids_explicit, explicit_specials);
 }
 
 Tokenizer Tokenizer::from_data(TokenizerData data) {
@@ -371,11 +438,12 @@ Tokenizer Tokenizer::from_data(TokenizerData data) {
     tok.unk_id_ = data.unk_id;
     tok.add_dummy_prefix_ = data.add_dummy_prefix;
     tok.backend_ = data.backend;
+    tok.format_version_ = data.format_version;
     if (tok.bos_id_ < 0 || tok.eos_id_ < 0 || tok.unk_id_ < 0 || tok.bos_id_ >= static_cast<index_t>(tok.vocab_.size()) ||
         tok.eos_id_ >= static_cast<index_t>(tok.vocab_.size()) || tok.unk_id_ >= static_cast<index_t>(tok.vocab_.size())) {
         throw ValueError("tokenizer special ids out of range");
     }
-    tok.rebuild_indexes(data.backend_explicit);
+    tok.rebuild_indexes(data.backend_explicit, data.special_ids_explicit, data.special_ids);
     return tok;
 }
 
@@ -397,11 +465,7 @@ const std::string& Tokenizer::token_piece(index_t id) const {
 }
 
 bool Tokenizer::is_special(index_t id) const {
-    if (id == bos_id_ || id == eos_id_ || id == unk_id_) return true;
-    const std::string& piece = token_piece(id);
-    return piece == "<pad>" || piece == "<unk>" || piece == "<s>" || piece == "</s>" ||
-           piece == "<|begin_of_text|>" || piece == "<|end_of_text|>" ||
-           piece == "<|im_start|>" || piece == "<|im_end|>" || piece == "<|eot_id|>";
+    return special_ids_.find(id) != special_ids_.end();
 }
 
 std::vector<std::string> Tokenizer::split_to_symbols(const std::string& text) const {
@@ -420,6 +484,36 @@ std::vector<std::string> Tokenizer::split_to_symbols(const std::string& text) co
         }
     }
     return symbols;
+}
+
+std::vector<std::string> Tokenizer::split_utf8_codepoints(const std::string& text) const {
+    // llama2.c run.c processes one UTF-8 codepoint at a time (L2C-4).
+    std::vector<std::string> out;
+    out.reserve(text.size());
+    for (std::size_t i = 0; i < text.size();) {
+        if (starts_with_marker(text, i, space_marker_) && space_marker_.size() > 1) {
+            out.push_back(space_marker_);
+            i += space_marker_.size();
+            continue;
+        }
+        const auto c0 = static_cast<unsigned char>(text[i]);
+        std::size_t len = 1;
+        if ((c0 & 0x80) == 0) len = 1;
+        else if ((c0 & 0xE0) == 0xC0) len = 2;
+        else if ((c0 & 0xF0) == 0xE0) len = 3;
+        else if ((c0 & 0xF8) == 0xF0) len = 4;
+        if (i + len > text.size()) len = 1;
+        // Validate continuation bytes; fall back to single byte on malformed UTF-8.
+        for (std::size_t k = 1; k < len; ++k) {
+            if ((static_cast<unsigned char>(text[i + k]) & 0xC0) != 0x80) {
+                len = 1;
+                break;
+            }
+        }
+        out.emplace_back(text.substr(i, len));
+        i += len;
+    }
+    return out;
 }
 
 std::vector<std::string> Tokenizer::bpe_merge_ranks(std::vector<std::string> symbols) const {
@@ -443,58 +537,9 @@ std::vector<std::string> Tokenizer::bpe_merge_ranks(std::vector<std::string> sym
     return symbols;
 }
 
-std::string Tokenizer::bpe_gpt2_token(const std::string& token) const {
-    // token is already GPT-2 unicode string; BPE over its UTF-8 codepoint units as used in HF
-    // (each mapped char may be 1-3 bytes; we split into the same units as vocab pieces by iterating decode table longest match from start as single symbols built by encoding each original byte)
-    // Simpler: split into symbols by reading each unicode codepoint as the encode output for one byte chain.
-    // The unicode string is concatenation of encode[b] for each byte. Split greedily using decode table.
-    std::vector<std::string> symbols;
-    for (std::size_t i = 0; i < token.size();) {
-        bool matched = false;
-        for (std::size_t len = std::min<std::size_t>(3, token.size() - i); len >= 1; --len) {
-            const std::string sub = token.substr(i, len);
-            if (gpt2_tables().decode.find(sub) != gpt2_tables().decode.end()) {
-                symbols.push_back(sub);
-                i += len;
-                matched = true;
-                break;
-            }
-        }
-        if (!matched) {
-            symbols.push_back(token.substr(i, 1));
-            ++i;
-        }
-    }
-    auto merged = bpe_merge_ranks(std::move(symbols));
-    std::string joined;
-    for (std::size_t i = 0; i < merged.size(); ++i) {
-        if (i) joined.push_back(' ');  // HF uses space-separated BPE word; we return joined differently
-        joined += merged[i];
-    }
-    // Return as space-separated list encoded by using a special join then split in caller
-    // Actually caller needs vector of pieces. Change to return vector via side channel - use space join of pieces with unlikely separator.
-    // Better return through a different method - fix encode_gpt2 to use vector directly.
-    (void)joined;
-    std::string out;
-    for (std::size_t i = 0; i < merged.size(); ++i) {
-        if (i) out.push_back('\x1E');
-        out += merged[i];
-    }
-    return out;
-}
-
 std::vector<index_t> Tokenizer::encode_gpt2_byte_bpe(const std::string& text) const {
-    // Collect special control pieces (e.g. <|im_start|>) for longest-match atomic encode.
-    std::vector<std::pair<std::string, index_t>> specials;
-    specials.reserve(64);
-    for (std::size_t id = 0; id < vocab_.size(); ++id) {
-        const std::string& piece = vocab_[id];
-        if (piece.size() >= 3 && piece.front() == '<' && piece.back() == '>') {
-            specials.emplace_back(piece, static_cast<index_t>(id));
-        }
-    }
-    std::sort(specials.begin(), specials.end(),
-              [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
+    // special_pieces_ is longest-first, built once in rebuild_specials (C-8).
+    const auto& specials = special_pieces_;
 
     std::vector<index_t> ids;
     std::size_t cursor = 0;
@@ -510,11 +555,8 @@ std::vector<index_t> Tokenizer::encode_gpt2_byte_bpe(const std::string& text) co
                 break;
             }
         }
-        if (ate_special) {
-            continue;
-        }
+        if (ate_special) continue;
 
-        // Take the next non-special span and GPT-2 pretok + BPE it.
         std::size_t end = cursor + 1;
         while (end < text.size()) {
             bool at_special = false;
@@ -525,9 +567,7 @@ std::vector<index_t> Tokenizer::encode_gpt2_byte_bpe(const std::string& text) co
                     break;
                 }
             }
-            if (at_special) {
-                break;
-            }
+            if (at_special) break;
             ++end;
         }
         const std::string span = text.substr(cursor, end - cursor);
@@ -604,6 +644,42 @@ void Tokenizer::append_piece_ids(const std::string& piece, std::vector<index_t>&
     }
 }
 
+std::vector<index_t> Tokenizer::encode_score_bpe(const std::string& text) const {
+    // Align with llama2.c run.c encode (L2C-2, L2C-4):
+    // 1) optional dummy prefix as space_marker_ (ASCII " " for llama2.c vocabs)
+    // 2) rewrite ' ' -> space_marker_
+    // 3) UTF-8 codepoint lookup; if missing, per-byte raw piece then <0xHH> then unk
+    // 4) score-based pair merges
+    std::string marked;
+    marked.reserve(text.size() * 2 + space_marker_.size());
+    if (add_dummy_prefix_ && !text.empty()) marked += space_marker_;
+    for (char ch : text) {
+        if (ch == ' ') marked += space_marker_;
+        else marked.push_back(ch);
+    }
+    std::vector<index_t> pieces;
+    for (const auto& symbol : split_utf8_codepoints(marked)) {
+        const auto it = token_to_id_.find(symbol);
+        if (it != token_to_id_.end()) {
+            pieces.push_back(it->second);
+            continue;
+        }
+        // Fallback: each raw byte as a 1-char vocab piece (llama2.c style), else <0xHH>, else unk.
+        for (char ch : symbol) {
+            const std::string one(1, ch);
+            const auto rit = token_to_id_.find(one);
+            if (rit != token_to_id_.end()) {
+                pieces.push_back(rit->second);
+                continue;
+            }
+            const std::string bt = byte_token(static_cast<unsigned char>(ch));
+            const auto bit = token_to_id_.find(bt);
+            pieces.push_back(bit != token_to_id_.end() ? bit->second : unk_id_);
+        }
+    }
+    return bpe_scores(std::move(pieces));
+}
+
 std::vector<index_t> Tokenizer::encode(const std::string& text, bool add_bos, bool add_eos) const {
     std::vector<index_t> ids;
     if (add_bos) ids.push_back(bos_id_);
@@ -612,27 +688,8 @@ std::vector<index_t> Tokenizer::encode(const std::string& text, bool add_bos, bo
         auto part = encode_gpt2_byte_bpe(text);
         ids.insert(ids.end(), part.begin(), part.end());
     } else if (backend_ == TokenizerBackend::ScoreBpe) {
-        std::string marked;
-        marked.reserve(text.size() * 2 + space_marker_.size());
-        if (add_dummy_prefix_ && !text.empty()) marked += space_marker_;
-        for (char ch : text) {
-            if (ch == ' ') marked += space_marker_;
-            else marked.push_back(ch);
-        }
-        std::vector<index_t> pieces;
-        for (const auto& symbol : split_to_symbols(marked)) {
-            const auto it = token_to_id_.find(symbol);
-            if (it != token_to_id_.end()) pieces.push_back(it->second);
-            else {
-                for (char ch : symbol) {
-                    const std::string bt = byte_token(static_cast<unsigned char>(ch));
-                    const auto bit = token_to_id_.find(bt);
-                    pieces.push_back(bit != token_to_id_.end() ? bit->second : unk_id_);
-                }
-            }
-        }
-        auto merged = bpe_scores(std::move(pieces));
-        ids.insert(ids.end(), merged.begin(), merged.end());
+        auto part = encode_score_bpe(text);
+        ids.insert(ids.end(), part.begin(), part.end());
     } else {
         std::string marked;
         marked.reserve(text.size() * 2 + space_marker_.size());
@@ -697,6 +754,13 @@ void Tokenizer::save(const std::string& path) const {
     write_pod<std::uint8_t>(out, scores_.empty() ? 0 : 1);
     if (!scores_.empty()) write_bytes(out, scores_.data(), scores_.size() * sizeof(f32));
     write_pod<std::uint8_t>(out, static_cast<std::uint8_t>(backend_));
+    // v4: explicit special id list (sorted for deterministic files)
+    std::vector<index_t> specials(special_ids_.begin(), special_ids_.end());
+    std::sort(specials.begin(), specials.end());
+    write_pod<std::uint32_t>(out, static_cast<std::uint32_t>(specials.size()));
+    for (index_t id : specials) {
+        write_pod<std::int64_t>(out, id);
+    }
 }
 
 Tokenizer Tokenizer::load(const std::string& path) {
@@ -737,6 +801,15 @@ Tokenizer Tokenizer::load(const std::string& path) {
     if (version >= 3) {
         data.backend = static_cast<TokenizerBackend>(read_pod<std::uint8_t>(in));
         data.backend_explicit = true;
+    }
+    data.format_version = version;
+    if (version >= 4) {
+        const auto n_special = read_pod<std::uint32_t>(in);
+        data.special_ids.reserve(n_special);
+        for (std::uint32_t i = 0; i < n_special; ++i) {
+            data.special_ids.push_back(read_pod<std::int64_t>(in));
+        }
+        data.special_ids_explicit = true;
     }
     if (data.merges.empty() && data.scores.empty()) throw IoError("tokenizer file missing merges and scores");
     return from_data(std::move(data));
