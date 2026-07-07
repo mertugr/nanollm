@@ -15,6 +15,15 @@ void require_shape(const Tensor& t, const Shape& expected, const char* name) {
     }
 }
 
+void require_quant_shape(const QuantMatrix& q, index_t rows, index_t cols, const char* name) {
+    if (q.rows != rows || q.cols != cols) {
+        throw ShapeError(std::string(name) + " quant shape mismatch: got [" + std::to_string(q.rows) +
+                         ", " + std::to_string(q.cols) + "], expected [" + std::to_string(rows) + ", " +
+                         std::to_string(cols) + "]");
+    }
+    q.validate();
+}
+
 std::uint32_t mix_seed(std::uint32_t seed, std::uint32_t salt) {
     std::uint32_t x = seed ^ (salt * 0x9E3779B9u);
     x ^= x >> 16;
@@ -81,6 +90,36 @@ void ModelWeights::validate(const ModelConfig& config) const {
     }
 }
 
+void QuantLayerWeights::validate(const ModelConfig& config) const {
+    validate_model_config(config);
+    const index_t dim = config.dim;
+    const index_t head_dim = config.head_dim();
+    const index_t q_dim = config.n_heads * head_dim;
+    const index_t kv_dim = config.n_kv_heads * head_dim;
+    require_shape(attn_norm, Shape{dim}, "attn_norm");
+    require_quant_shape(wq, dim, q_dim, "wq");
+    require_quant_shape(wk, dim, kv_dim, "wk");
+    require_quant_shape(wv, dim, kv_dim, "wv");
+    require_quant_shape(wo, q_dim, dim, "wo");
+    require_shape(ffn_norm, Shape{dim}, "ffn_norm");
+    require_quant_shape(w_gate, dim, config.ffn_dim, "w_gate");
+    require_quant_shape(w_up, dim, config.ffn_dim, "w_up");
+    require_quant_shape(w_down, config.ffn_dim, dim, "w_down");
+}
+
+void QuantModelWeights::validate(const ModelConfig& config) const {
+    validate_model_config(config);
+    require_shape(tok_embeddings, Shape{config.vocab_size, config.dim}, "tok_embeddings");
+    require_shape(final_norm, Shape{config.dim}, "final_norm");
+    require_quant_shape(lm_head, config.dim, config.vocab_size, "lm_head");
+    if (static_cast<index_t>(layers.size()) != config.n_layers) {
+        throw ShapeError("qweights.layers size must equal n_layers");
+    }
+    for (const auto& layer : layers) {
+        layer.validate(config);
+    }
+}
+
 void fill_synthetic(Tensor& tensor, std::uint32_t seed, f32 scale) {
     if (!tensor.is_contiguous()) {
         throw ValueError("fill_synthetic requires a contiguous tensor");
@@ -135,6 +174,51 @@ ModelWeights make_synthetic_weights(const ModelConfig& config, std::uint32_t see
     fill_synthetic(weights.lm_head, mix_seed(seed, 9), 0.02f);
     weights.validate(config);
     return weights;
+}
+
+QuantModelWeights quantize_model_weights(const ModelWeights& weights) {
+    QuantModelWeights out;
+    out.tok_embeddings = weights.tok_embeddings.clone();
+    out.final_norm = weights.final_norm.clone();
+    out.lm_head = quantize_matrix_per_column(weights.lm_head);
+    out.layers.resize(weights.layers.size());
+    for (std::size_t i = 0; i < weights.layers.size(); ++i) {
+        const auto& L = weights.layers[i];
+        auto& Q = out.layers[i];
+        Q.attn_norm = L.attn_norm.clone();
+        Q.ffn_norm = L.ffn_norm.clone();
+        Q.wq = quantize_matrix_per_column(L.wq);
+        Q.wk = quantize_matrix_per_column(L.wk);
+        Q.wv = quantize_matrix_per_column(L.wv);
+        Q.wo = quantize_matrix_per_column(L.wo);
+        Q.w_gate = quantize_matrix_per_column(L.w_gate);
+        Q.w_up = quantize_matrix_per_column(L.w_up);
+        Q.w_down = quantize_matrix_per_column(L.w_down);
+    }
+    return out;
+}
+
+ModelWeights dequantize_model_weights(const QuantModelWeights& qweights, const ModelConfig& config) {
+    (void)config;
+    ModelWeights out;
+    out.tok_embeddings = qweights.tok_embeddings.clone();
+    out.final_norm = qweights.final_norm.clone();
+    out.lm_head = dequantize_matrix(qweights.lm_head);
+    out.layers.resize(qweights.layers.size());
+    for (std::size_t i = 0; i < qweights.layers.size(); ++i) {
+        const auto& Q = qweights.layers[i];
+        auto& L = out.layers[i];
+        L.attn_norm = Q.attn_norm.clone();
+        L.ffn_norm = Q.ffn_norm.clone();
+        L.wq = dequantize_matrix(Q.wq);
+        L.wk = dequantize_matrix(Q.wk);
+        L.wv = dequantize_matrix(Q.wv);
+        L.wo = dequantize_matrix(Q.wo);
+        L.w_gate = dequantize_matrix(Q.w_gate);
+        L.w_up = dequantize_matrix(Q.w_up);
+        L.w_down = dequantize_matrix(Q.w_down);
+    }
+    return out;
 }
 
 }  // namespace nanollm

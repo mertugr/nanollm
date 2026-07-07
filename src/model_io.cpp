@@ -68,7 +68,7 @@ Tensor read_tensor(std::istream& in) {
     return tensor;
 }
 
-void write_config(std::ostream& out, const ModelConfig& config) {
+void write_config(std::ostream& out, const ModelConfig& config, WeightFormat weight_format) {
     write_pod<std::int64_t>(out, config.dim);
     write_pod<std::int64_t>(out, config.n_layers);
     write_pod<std::int64_t>(out, config.n_heads);
@@ -83,10 +83,48 @@ void write_config(std::ostream& out, const ModelConfig& config) {
     write_pod<std::int64_t>(out, config.unk_token_id);
     write_pod<std::uint8_t>(out, config.tie_embeddings ? 1 : 0);
     write_pod<std::uint8_t>(out, static_cast<std::uint8_t>(config.rope_layout));
+    write_pod<std::uint8_t>(out, static_cast<std::uint8_t>(weight_format));
 }
 
-ModelConfig read_config_fields(std::istream& in, std::uint32_t version) {
+void write_quant_matrix(std::ostream& out, const QuantMatrix& qm) {
+    qm.validate();
+    write_pod<std::int64_t>(out, qm.rows);
+    write_pod<std::int64_t>(out, qm.cols);
+    if (qm.cols > 0) {
+        write_bytes(out, qm.scale.data(), static_cast<std::size_t>(qm.cols) * sizeof(f32));
+    }
+    if (!qm.q.empty()) {
+        write_bytes(out, qm.q.data(), qm.q.size() * sizeof(std::int8_t));
+    }
+}
+
+QuantMatrix read_quant_matrix(std::istream& in) {
+    QuantMatrix qm;
+    qm.rows = read_pod<std::int64_t>(in);
+    qm.cols = read_pod<std::int64_t>(in);
+    if (qm.rows < 0 || qm.cols < 0) {
+        throw IoError("negative quant matrix dimension");
+    }
+    qm.scale.resize(static_cast<std::size_t>(qm.cols));
+    if (qm.cols > 0) {
+        read_bytes(in, qm.scale.data(), static_cast<std::size_t>(qm.cols) * sizeof(f32));
+    }
+    qm.q.resize(static_cast<std::size_t>(qm.rows * qm.cols));
+    if (!qm.q.empty()) {
+        read_bytes(in, qm.q.data(), qm.q.size() * sizeof(std::int8_t));
+    }
+    qm.validate();
+    return qm;
+}
+
+struct ConfigHeader {
     ModelConfig config;
+    WeightFormat weight_format = WeightFormat::F32;
+};
+
+ConfigHeader read_config_fields(std::istream& in, std::uint32_t version) {
+    ConfigHeader hdr;
+    ModelConfig& config = hdr.config;
     config.dim = read_pod<std::int64_t>(in);
     config.n_layers = read_pod<std::int64_t>(in);
     config.n_heads = read_pod<std::int64_t>(in);
@@ -105,8 +143,16 @@ ModelConfig read_config_fields(std::istream& in, std::uint32_t version) {
     } else {
         config.rope_layout = RopeLayout::Interleaved;
     }
+    if (version >= 3) {
+        hdr.weight_format = static_cast<WeightFormat>(read_pod<std::uint8_t>(in));
+        if (hdr.weight_format != WeightFormat::F32 && hdr.weight_format != WeightFormat::Int8PerColumn) {
+            throw IoError("unsupported weight_format in model file");
+        }
+    } else {
+        hdr.weight_format = WeightFormat::F32;
+    }
     validate_model_config(config);
-    return config;
+    return hdr;
 }
 
 }  // namespace
@@ -121,7 +167,7 @@ void save_model(const std::string& path, const ModelConfig& config, const ModelW
     }
     write_bytes(out, kModelMagic, 4);
     write_pod<std::uint32_t>(out, kModelFormatVersion);
-    write_config(out, config);
+    write_config(out, config, WeightFormat::F32);
 
     write_tensor(out, weights.tok_embeddings);
     for (const auto& layer : weights.layers) {
@@ -144,6 +190,39 @@ void save_model(const std::string& path, const ModelConfig& config, const ModelW
     }
 }
 
+void save_model_int8(const std::string& path, const ModelConfig& config, const QuantModelWeights& qweights) {
+    validate_model_config(config);
+    qweights.validate(config);
+    // int8 path stores an explicit lm_head always (even if source was tied).
+    if (config.tie_embeddings) {
+        throw ValueError("save_model_int8 requires config.tie_embeddings=false (materialize lm_head first)");
+    }
+
+    std::ofstream out(path, std::ios::binary);
+    if (!out) {
+        throw IoError("unable to open model file for write: " + path);
+    }
+    write_bytes(out, kModelMagic, 4);
+    write_pod<std::uint32_t>(out, kModelFormatVersion);
+    write_config(out, config, WeightFormat::Int8PerColumn);
+
+    write_tensor(out, qweights.tok_embeddings);
+    for (const auto& layer : qweights.layers) {
+        write_tensor(out, layer.attn_norm);
+        write_quant_matrix(out, layer.wq);
+        write_quant_matrix(out, layer.wk);
+        write_quant_matrix(out, layer.wv);
+        write_quant_matrix(out, layer.wo);
+        write_tensor(out, layer.ffn_norm);
+        write_quant_matrix(out, layer.w_gate);
+        write_quant_matrix(out, layer.w_up);
+        write_quant_matrix(out, layer.w_down);
+    }
+    write_tensor(out, qweights.final_norm);
+    write_pod<std::uint8_t>(out, 0);  // not tied in payload
+    write_quant_matrix(out, qweights.lm_head);
+}
+
 ModelFile load_model(const std::string& path) {
     std::ifstream in(path, std::ios::binary);
     if (!in) {
@@ -161,7 +240,36 @@ ModelFile load_model(const std::string& path) {
 
     ModelFile file;
     file.format_version = version;
-    file.config = read_config_fields(in, version);
+    const ConfigHeader hdr = read_config_fields(in, version);
+    file.config = hdr.config;
+    file.weight_format = hdr.weight_format;
+
+    if (file.weight_format == WeightFormat::Int8PerColumn) {
+        file.qweights.tok_embeddings = read_tensor(in);
+        file.qweights.layers.resize(static_cast<std::size_t>(file.config.n_layers));
+        for (auto& layer : file.qweights.layers) {
+            layer.attn_norm = read_tensor(in);
+            layer.wq = read_quant_matrix(in);
+            layer.wk = read_quant_matrix(in);
+            layer.wv = read_quant_matrix(in);
+            layer.wo = read_quant_matrix(in);
+            layer.ffn_norm = read_tensor(in);
+            layer.w_gate = read_quant_matrix(in);
+            layer.w_up = read_quant_matrix(in);
+            layer.w_down = read_quant_matrix(in);
+        }
+        file.qweights.final_norm = read_tensor(in);
+        const auto tied = read_pod<std::uint8_t>(in) != 0;
+        if (tied) {
+            throw IoError("int8 model payload must not use tied embeddings flag");
+        }
+        file.qweights.lm_head = read_quant_matrix(in);
+        // Force config to reflect materialized head.
+        file.config.tie_embeddings = false;
+        file.qweights.validate(file.config);
+        return file;
+    }
+
     file.weights.tok_embeddings = read_tensor(in);
     file.weights.layers.resize(static_cast<std::size_t>(file.config.n_layers));
     for (auto& layer : file.weights.layers) {
