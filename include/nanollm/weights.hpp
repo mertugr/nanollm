@@ -16,6 +16,9 @@ struct TransformerLayerWeights {
     Tensor wq;         // [dim, n_heads * head_dim]
     Tensor wk;         // [dim, n_kv_heads * head_dim]
     Tensor wv;         // [dim, n_kv_heads * head_dim]
+    Tensor bq;         // [n_heads * head_dim] optional (empty if no bias)
+    Tensor bk;         // [n_kv_heads * head_dim]
+    Tensor bv;         // [n_kv_heads * head_dim]
     Tensor wo;         // [n_heads * head_dim, dim]
     Tensor ffn_norm;   // [dim]
     Tensor w_gate;     // [dim, ffn_dim]
@@ -40,6 +43,9 @@ struct QuantLayerWeights {
     QuantMatrix wq;
     QuantMatrix wk;
     QuantMatrix wv;
+    Tensor bq;  // f32 biases (always full precision; empty if none)
+    Tensor bk;
+    Tensor bv;
     QuantMatrix wo;
     Tensor ffn_norm;  // [dim] f32
     QuantMatrix w_gate;
@@ -64,6 +70,9 @@ struct Quant4LayerWeights {
     QuantMatrix4 wq;
     QuantMatrix4 wk;
     QuantMatrix4 wv;
+    Tensor bq;
+    Tensor bk;
+    Tensor bv;
     QuantMatrix4 wo;
     Tensor ffn_norm;
     QuantMatrix4 w_gate;

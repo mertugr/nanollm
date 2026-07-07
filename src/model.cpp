@@ -49,6 +49,16 @@ void linear(const Tensor& x_vec, const QuantMatrix4& weight, Tensor& out_vec) {
     linear_i4(contiguous_vec(x_vec, weight.rows), weight, out_vec);
 }
 
+
+void add_bias_inplace(Tensor& vec, const Tensor& bias) {
+    if (bias.empty()) return;
+    if (vec.ndim() != 1 || bias.ndim() != 1 || vec.size(0) != bias.size(0)) {
+        throw ShapeError("add_bias_inplace shape mismatch");
+    }
+    add_inplace(vec, bias);
+}
+
+
 f32 dot_stride(const f32* a, const f32* b, index_t n) {
     f32 sum = 0.0f;
     index_t i = 0;
@@ -117,6 +127,11 @@ void attention_decode(const Tensor& x,
     linear(scratch.x_norm, weights.wq, scratch.q);
     linear(scratch.x_norm, weights.wk, scratch.k);
     linear(scratch.x_norm, weights.wv, scratch.v);
+    if (config.has_qkv_bias) {
+        add_bias_inplace(scratch.q, weights.bq);
+        add_bias_inplace(scratch.k, weights.bk);
+        add_bias_inplace(scratch.v, weights.bv);
+    }
 
     Tensor q_heads = scratch.q.view({n_heads, head_dim});
     Tensor k_heads = scratch.k.view({n_kv_heads, head_dim});
@@ -234,6 +249,11 @@ void attention_decode(const Tensor& x,
     linear(scratch.x_norm, weights.wq, scratch.q);
     linear(scratch.x_norm, weights.wk, scratch.k);
     linear(scratch.x_norm, weights.wv, scratch.v);
+    if (config.has_qkv_bias) {
+        add_bias_inplace(scratch.q, weights.bq);
+        add_bias_inplace(scratch.k, weights.bk);
+        add_bias_inplace(scratch.v, weights.bv);
+    }
 
     Tensor q_heads = scratch.q.view({n_heads, head_dim});
     Tensor k_heads = scratch.k.view({n_kv_heads, head_dim});
@@ -350,6 +370,11 @@ void attention_decode(const Tensor& x,
     linear(scratch.x_norm, weights.wq, scratch.q);
     linear(scratch.x_norm, weights.wk, scratch.k);
     linear(scratch.x_norm, weights.wv, scratch.v);
+    if (config.has_qkv_bias) {
+        add_bias_inplace(scratch.q, weights.bq);
+        add_bias_inplace(scratch.k, weights.bk);
+        add_bias_inplace(scratch.v, weights.bv);
+    }
 
     Tensor q_heads = scratch.q.view({n_heads, head_dim});
     Tensor k_heads = scratch.k.view({n_kv_heads, head_dim});

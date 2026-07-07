@@ -33,6 +33,16 @@ void require_quant4_shape(const QuantMatrix4& q, index_t rows, index_t cols, con
     q.validate();
 }
 
+void require_optional_bias(const Tensor& t, index_t expected_len, bool required, const char* name) {
+    if (!required) {
+        if (t.data() != nullptr && t.numel() != 0) {
+            throw ValueError(std::string(name) + " must be empty when has_qkv_bias=false");
+        }
+        return;
+    }
+    require_shape(t, Shape{expected_len}, name);
+}
+
 std::uint32_t mix_seed(std::uint32_t seed, std::uint32_t salt) {
     std::uint32_t x = seed ^ (salt * 0x9E3779B9u);
     x ^= x >> 16;
@@ -79,6 +89,9 @@ void TransformerLayerWeights::validate(const ModelConfig& config) const {
     require_shape(wq, Shape{dim, q_dim}, "wq");
     require_shape(wk, Shape{dim, kv_dim}, "wk");
     require_shape(wv, Shape{dim, kv_dim}, "wv");
+    require_optional_bias(bq, q_dim, config.has_qkv_bias, "bq");
+    require_optional_bias(bk, kv_dim, config.has_qkv_bias, "bk");
+    require_optional_bias(bv, kv_dim, config.has_qkv_bias, "bv");
     require_shape(wo, Shape{q_dim, dim}, "wo");
     require_shape(ffn_norm, Shape{dim}, "ffn_norm");
     require_shape(w_gate, Shape{dim, config.ffn_dim}, "w_gate");
@@ -109,6 +122,9 @@ void QuantLayerWeights::validate(const ModelConfig& config) const {
     require_quant_shape(wq, dim, q_dim, "wq");
     require_quant_shape(wk, dim, kv_dim, "wk");
     require_quant_shape(wv, dim, kv_dim, "wv");
+    require_optional_bias(bq, q_dim, config.has_qkv_bias, "bq");
+    require_optional_bias(bk, kv_dim, config.has_qkv_bias, "bk");
+    require_optional_bias(bv, kv_dim, config.has_qkv_bias, "bv");
     require_quant_shape(wo, q_dim, dim, "wo");
     require_shape(ffn_norm, Shape{dim}, "ffn_norm");
     require_quant_shape(w_gate, dim, config.ffn_dim, "w_gate");
@@ -199,6 +215,9 @@ QuantModelWeights quantize_model_weights(const ModelWeights& weights) {
         Q.wq = quantize_matrix_per_column(L.wq);
         Q.wk = quantize_matrix_per_column(L.wk);
         Q.wv = quantize_matrix_per_column(L.wv);
+        if (L.bq.numel() > 0) Q.bq = L.bq.clone();
+        if (L.bk.numel() > 0) Q.bk = L.bk.clone();
+        if (L.bv.numel() > 0) Q.bv = L.bv.clone();
         Q.wo = quantize_matrix_per_column(L.wo);
         Q.w_gate = quantize_matrix_per_column(L.w_gate);
         Q.w_up = quantize_matrix_per_column(L.w_up);
@@ -222,6 +241,9 @@ ModelWeights dequantize_model_weights(const QuantModelWeights& qweights, const M
         L.wq = dequantize_matrix(Q.wq);
         L.wk = dequantize_matrix(Q.wk);
         L.wv = dequantize_matrix(Q.wv);
+        if (Q.bq.numel() > 0) L.bq = Q.bq.clone();
+        if (Q.bk.numel() > 0) L.bk = Q.bk.clone();
+        if (Q.bv.numel() > 0) L.bv = Q.bv.clone();
         L.wo = dequantize_matrix(Q.wo);
         L.w_gate = dequantize_matrix(Q.w_gate);
         L.w_up = dequantize_matrix(Q.w_up);
@@ -241,6 +263,9 @@ void Quant4LayerWeights::validate(const ModelConfig& config) const {
     require_quant4_shape(wq, dim, q_dim, "wq");
     require_quant4_shape(wk, dim, kv_dim, "wk");
     require_quant4_shape(wv, dim, kv_dim, "wv");
+    require_optional_bias(bq, q_dim, config.has_qkv_bias, "bq");
+    require_optional_bias(bk, kv_dim, config.has_qkv_bias, "bk");
+    require_optional_bias(bv, kv_dim, config.has_qkv_bias, "bv");
     require_quant4_shape(wo, q_dim, dim, "wo");
     require_shape(ffn_norm, Shape{dim}, "ffn_norm");
     require_quant4_shape(w_gate, dim, config.ffn_dim, "w_gate");
@@ -282,6 +307,9 @@ Quant4ModelWeights quantize_model_weights_int4(const ModelWeights& weights, inde
         Q.wq = quantize_matrix_int4(L.wq, group_size);
         Q.wk = quantize_matrix_int4(L.wk, group_size);
         Q.wv = quantize_matrix_int4(L.wv, group_size);
+        if (L.bq.numel() > 0) Q.bq = L.bq.clone();
+        if (L.bk.numel() > 0) Q.bk = L.bk.clone();
+        if (L.bv.numel() > 0) Q.bv = L.bv.clone();
         Q.wo = quantize_matrix_int4(L.wo, group_size);
         Q.w_gate = quantize_matrix_int4(L.w_gate, group_size);
         Q.w_up = quantize_matrix_int4(L.w_up, group_size);
@@ -305,6 +333,9 @@ ModelWeights dequantize_model_weights_int4(const Quant4ModelWeights& qweights, c
         L.wq = dequantize_matrix4(Q.wq);
         L.wk = dequantize_matrix4(Q.wk);
         L.wv = dequantize_matrix4(Q.wv);
+        if (Q.bq.numel() > 0) L.bq = Q.bq.clone();
+        if (Q.bk.numel() > 0) L.bk = Q.bk.clone();
+        if (Q.bv.numel() > 0) L.bv = Q.bv.clone();
         L.wo = dequantize_matrix4(Q.wo);
         L.w_gate = dequantize_matrix4(Q.w_gate);
         L.w_up = dequantize_matrix4(Q.w_up);

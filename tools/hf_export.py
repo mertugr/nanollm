@@ -54,7 +54,7 @@ def resolve_rope_type(cfg) -> str:
             pass
     return "default"
 
-SUPPORTED_ARCH = {"LlamaForCausalLM"}
+SUPPORTED_ARCH = {"LlamaForCausalLM", "Qwen2ForCausalLM"}
 
 
 def _require_hf():
@@ -188,7 +188,8 @@ def classify_tokenizer_backend(
         merges_raw = (tok_json.get("model") or {}).get("merges")
 
     is_gpt2_byte = False
-    if "gpt2" in tok_class:
+    if "gpt2" in tok_class or "qwen" in tok_class:
+        # Qwen2 uses GPT-2-style byte-level BPE (Ġ / Ċ) with merges.
         is_gpt2_byte = True
     elif has_gpt2_space and has_newline_standin and merges_raw:
         is_gpt2_byte = True
@@ -235,6 +236,8 @@ def _infer_chat_family(model_id: str, tokenizer) -> str:
         return "tinyllama"
     if "smollm" in mid:
         return "chatml"
+    if "qwen" in mid:
+        return "chatml"  # Qwen2 instruct uses ChatML + default system in HF jinja
     if "chatml" in tmpl or "<|im_start|>" in tmpl:
         return "chatml"
     if "<|begin_of_text|>" in tmpl or "header_id" in tmpl:
@@ -307,26 +310,39 @@ def export_hf(
     if not tie and "lm_head.weight" not in state:
         tie = True
 
+    head_dim = dim // n_heads
+    kv_dim = n_kv_heads * head_dim
+    q_dim = n_heads * head_dim
+    # Qwen2: q/k/v projection biases; Llama: typically absent.
+    has_qkv_bias = any(
+        f"model.layers.{i}.self_attn.q_proj.bias" in state for i in range(min(1, n_layers))
+    ) or (f"model.layers.0.self_attn.q_proj.bias" in state)
+
     layers = []
     for i in range(n_layers):
         p = f"model.layers.{i}"
-        layers.append(
-            {
-                "attn_norm": tensor(f"{p}.input_layernorm.weight"),
-                "wq": transpose_out_in(tensor(f"{p}.self_attn.q_proj.weight")),
-                "wk": transpose_out_in(tensor(f"{p}.self_attn.k_proj.weight")),
-                "wv": transpose_out_in(tensor(f"{p}.self_attn.v_proj.weight")),
-                "wo": transpose_out_in(tensor(f"{p}.self_attn.o_proj.weight")),
-                "ffn_norm": tensor(f"{p}.post_attention_layernorm.weight"),
-                "w_gate": transpose_out_in(tensor(f"{p}.mlp.gate_proj.weight")),
-                "w_up": transpose_out_in(tensor(f"{p}.mlp.up_proj.weight")),
-                "w_down": transpose_out_in(tensor(f"{p}.mlp.down_proj.weight")),
-            }
-        )
-        head_dim = dim // n_heads
-        kv_dim = n_kv_heads * head_dim
-        if layers[-1]["wq"].shape != (dim, dim):
-            raise ValueError(f"layer {i} wq shape {layers[-1]['wq'].shape}")
+        layer = {
+            "attn_norm": tensor(f"{p}.input_layernorm.weight"),
+            "wq": transpose_out_in(tensor(f"{p}.self_attn.q_proj.weight")),
+            "wk": transpose_out_in(tensor(f"{p}.self_attn.k_proj.weight")),
+            "wv": transpose_out_in(tensor(f"{p}.self_attn.v_proj.weight")),
+            "wo": transpose_out_in(tensor(f"{p}.self_attn.o_proj.weight")),
+            "ffn_norm": tensor(f"{p}.post_attention_layernorm.weight"),
+            "w_gate": transpose_out_in(tensor(f"{p}.mlp.gate_proj.weight")),
+            "w_up": transpose_out_in(tensor(f"{p}.mlp.up_proj.weight")),
+            "w_down": transpose_out_in(tensor(f"{p}.mlp.down_proj.weight")),
+        }
+        if has_qkv_bias:
+            layer["bq"] = np.ascontiguousarray(tensor(f"{p}.self_attn.q_proj.bias").astype(np.float32))
+            layer["bk"] = np.ascontiguousarray(tensor(f"{p}.self_attn.k_proj.bias").astype(np.float32))
+            layer["bv"] = np.ascontiguousarray(tensor(f"{p}.self_attn.v_proj.bias").astype(np.float32))
+            if layer["bq"].shape != (q_dim,):
+                raise ValueError(f"layer {i} bq shape {layer['bq'].shape} expected {(q_dim,)}")
+            if layer["bk"].shape != (kv_dim,):
+                raise ValueError(f"layer {i} bk shape {layer['bk'].shape} expected {(kv_dim,)}")
+        layers.append(layer)
+        if layers[-1]["wq"].shape != (dim, q_dim):
+            raise ValueError(f"layer {i} wq shape {layers[-1]['wq'].shape} expected {(dim, q_dim)}")
         if layers[-1]["wk"].shape != (dim, kv_dim):
             raise ValueError(f"layer {i} wk shape {layers[-1]['wk'].shape} expected {(dim, kv_dim)}")
 
@@ -361,16 +377,24 @@ def export_hf(
     add_dummy = False if backend_id == BACKEND_GPT2_BYTE_BPE else _infer_add_dummy_prefix(
         tokenizer, vocab, merges, scores, backend_id
     )
-    bos = int(getattr(tokenizer, "bos_token_id", None) or getattr(cfg, "bos_token_id", 1) or 0)
-    eos = int(getattr(tokenizer, "eos_token_id", None) or getattr(cfg, "eos_token_id", 2) or 0)
+    raw_bos = getattr(tokenizer, "bos_token_id", None)
+    if raw_bos is None:
+        raw_bos = getattr(cfg, "bos_token_id", None)
+    raw_eos = getattr(tokenizer, "eos_token_id", None)
+    if raw_eos is None:
+        raw_eos = getattr(cfg, "eos_token_id", None)
+    # Qwen2 has bos_token_id=None; use pad/unk-safe fallbacks only for file fields.
+    bos = int(raw_bos) if raw_bos is not None else 0
+    eos = int(raw_eos) if raw_eos is not None else 0
     unk = int(getattr(tokenizer, "unk_token_id", None) or 0)
-    # GPT-2 / SmolLM often use bos_token_id for a chat control token (e.g. <|im_start|>).
-    # HF encode(text, add_special_tokens=True) may NOT prefix that id for plain text.
-    # Prefer matching plain-text HF encode unless the tokenizer truly auto-inserts BOS.
-    add_bos_default = True
-    if backend_id == BACKEND_GPT2_BYTE_BPE:
-        probe_ids = tokenizer.encode("hello", add_special_tokens=True)
-        add_bos_default = bool(probe_ids and int(probe_ids[0]) == bos and len(probe_ids) > 1)
+    # Prefer matching plain-text HF encode for add_bos default.
+    add_bos_default = False
+    probe_ids = tokenizer.encode("hello", add_special_tokens=True)
+    if raw_bos is not None and probe_ids and int(probe_ids[0]) == int(raw_bos) and len(probe_ids) > 1:
+        add_bos_default = True
+    elif backend_id != BACKEND_GPT2_BYTE_BPE and raw_bos is not None:
+        # SentencePiece / Llama-style often prefixes BOS for add_special_tokens=True.
+        add_bos_default = bool(probe_ids and int(probe_ids[0]) == int(raw_bos))
     pad = getattr(tokenizer, "pad_token_id", None)
     if pad is not None and int(pad) < 0:
         pad = None
@@ -378,10 +402,17 @@ def export_hf(
     stop_ids = [eos]
     if pad is not None and int(pad) >= 0 and int(pad) != unk:
         stop_ids.append(int(pad))
-    for piece in (b"<|eot_id|>", b"<|end_of_text|>", b"</s>", b"<|im_end|>"):
+    for piece in (
+        b"<|eot_id|>", b"<|end_of_text|>", b"</s>", b"<|im_end|>",
+        b"<|endoftext|>", b"<|im_start|>",
+    ):
         idx = piece_to_id.get(piece)
         if idx is not None and idx != unk:
             stop_ids.append(idx)
+    # Do not use im_start as a stop id for generation.
+    im_start = piece_to_id.get(b"<|im_start|>")
+    if im_start is not None and im_start in stop_ids and im_start != eos:
+        stop_ids = [x for x in stop_ids if x != im_start]
     stop_ids = sorted(set(stop_ids))
 
     write_model(
@@ -404,6 +435,7 @@ def export_hf(
         final_norm=final_norm,
         lm_head=lm_head,
         rope_layout=ROPE_HALF,
+        has_qkv_bias=has_qkv_bias,
     )
     write_tokenizer(
         tok_out,
@@ -444,6 +476,7 @@ def export_hf(
         "rope_layout": "half",
         "norm_eps": norm_eps,
         "tie_embeddings": tie,
+        "has_qkv_bias": has_qkv_bias,
     }
     meta_path = meta_out or model_out.with_suffix(".meta.json")
     write_meta(meta_path, meta)
@@ -453,7 +486,7 @@ def export_hf(
     hf_ids = tokenizer.encode(probe, add_special_tokens=True)
     print(
         f"exported HF {model_id} -> {model_out}, {tok_out}, {meta_path}\n"
-        f"  backend={backend_name} rope_theta={rope_theta} rope_layout=half "
+        f"  backend={backend_name} rope_theta={rope_theta} rope_layout=half has_qkv_bias={int(has_qkv_bias)} "
         f"space_marker={space_marker!r} add_dummy_prefix={add_dummy} "
         f"vocab={vocab_size} layers={n_layers} stop_ids={stop_ids}\n"
         f"  hf_encode({probe!r})={hf_ids}"
