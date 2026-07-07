@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace nanollm {
@@ -38,36 +40,66 @@ void store_strided(Tensor& t, index_t i0, index_t i1, f32 v) {
     t.data()[i0 * t.strides()[0] + i1 * t.strides()[1]] = v;
 }
 
-void matmul_blocked_contiguous(const f32* a, const f32* b, f32* c, index_t M, index_t N, index_t K) {
-    std::memset(c, 0, static_cast<std::size_t>(M * N) * sizeof(f32));
-
+void matmul_blocked_panel(const f32* a, const f32* b, f32* c, index_t M, index_t N, index_t K,
+                          index_t j0, index_t j_max) {
     for (index_t i0 = 0; i0 < M; i0 += kBlockM) {
         const index_t i_max = std::min(i0 + kBlockM, M);
-        for (index_t j0 = 0; j0 < N; j0 += kBlockN) {
-            const index_t j_max = std::min(j0 + kBlockN, N);
-            for (index_t k0 = 0; k0 < K; k0 += kBlockK) {
-                const index_t k_max = std::min(k0 + kBlockK, K);
-                for (index_t i = i0; i < i_max; ++i) {
-                    const f32* a_row = a + i * K;
-                    f32* c_row = c + i * N;
-                    for (index_t k = k0; k < k_max; ++k) {
-                        const f32 aik = a_row[k];
-                        const f32* b_row = b + k * N;
-                        index_t j = j0;
-                        for (; j + 3 < j_max; j += 4) {
-                            c_row[j] += aik * b_row[j];
-                            c_row[j + 1] += aik * b_row[j + 1];
-                            c_row[j + 2] += aik * b_row[j + 2];
-                            c_row[j + 3] += aik * b_row[j + 3];
-                        }
-                        for (; j < j_max; ++j) {
-                            c_row[j] += aik * b_row[j];
-                        }
+        for (index_t k0 = 0; k0 < K; k0 += kBlockK) {
+            const index_t k_max = std::min(k0 + kBlockK, K);
+            for (index_t i = i0; i < i_max; ++i) {
+                const f32* a_row = a + i * K;
+                f32* c_row = c + i * N;
+                for (index_t k = k0; k < k_max; ++k) {
+                    const f32 aik = a_row[k];
+                    const f32* b_row = b + k * N;
+                    index_t j = j0;
+                    for (; j + 3 < j_max; j += 4) {
+                        c_row[j] += aik * b_row[j];
+                        c_row[j + 1] += aik * b_row[j + 1];
+                        c_row[j + 2] += aik * b_row[j + 2];
+                        c_row[j + 3] += aik * b_row[j + 3];
+                    }
+                    for (; j < j_max; ++j) {
+                        c_row[j] += aik * b_row[j];
                     }
                 }
             }
         }
     }
+}
+
+unsigned matmul_thread_count() {
+    // NANOLLM_NUM_THREADS=1 disables parallelism; default = hardware concurrency (capped).
+    const char* env = std::getenv("NANOLLM_NUM_THREADS");
+    unsigned hw = std::thread::hardware_concurrency();
+    if (hw == 0) hw = 1;
+    if (env == nullptr || env[0] == '\0') {
+        return std::min(hw, 8u);
+    }
+    const int v = std::atoi(env);
+    if (v <= 1) return 1;
+    return static_cast<unsigned>(std::min<int>(v, static_cast<int>(hw)));
+}
+
+void matmul_blocked_contiguous(const f32* a, const f32* b, f32* c, index_t M, index_t N, index_t K) {
+    std::memset(c, 0, static_cast<std::size_t>(M * N) * sizeof(f32));
+    const unsigned nthreads = matmul_thread_count();
+    // Parallelize over output columns when the panel is large enough.
+    const bool parallel = nthreads > 1 && N >= 256 && (M * N * K) >= (1 << 18);
+    if (!parallel) {
+        matmul_blocked_panel(a, b, c, M, N, K, 0, N);
+        return;
+    }
+    std::vector<std::thread> threads;
+    threads.reserve(nthreads);
+    const index_t chunk = (N + static_cast<index_t>(nthreads) - 1) / static_cast<index_t>(nthreads);
+    for (unsigned t = 0; t < nthreads; ++t) {
+        const index_t j0 = static_cast<index_t>(t) * chunk;
+        if (j0 >= N) break;
+        const index_t j_max = std::min(j0 + chunk, N);
+        threads.emplace_back([=]() { matmul_blocked_panel(a, b, c, M, N, K, j0, j_max); });
+    }
+    for (auto& th : threads) th.join();
 }
 
 void matmul_strided(const Tensor& a, const Tensor& b, Tensor& out) {
@@ -444,6 +476,41 @@ void compute_rope_inv_freq(f32* inv_freq,
             const f32 ramp = yarn_linear_ramp(low, high, j);
             const f32 inv_ext_factor = 1.0f - ramp;
             inv_freq[j] = inv_int * (1.0f - inv_ext_factor) + inv_ext * inv_ext_factor;
+        }
+        if (attention_factor_out) *attention_factor_out = attention_factor;
+        return;
+    }
+
+    if (scaling.type == RopeScalingType::Longrope) {
+        const index_t orig_max = scaling.original_max_position_embeddings > 0
+                                     ? scaling.original_max_position_embeddings
+                                     : max_position_embeddings;
+        if (orig_max <= 0) {
+            throw ValueError("LongRoPE requires original_max_position_embeddings");
+        }
+        f32 factor = scaling.factor;
+        if (!(factor > 0.0f) && max_position_embeddings > 0) {
+            factor = static_cast<f32>(max_position_embeddings) / static_cast<f32>(orig_max);
+        }
+        if (!(factor > 0.0f)) factor = 1.0f;
+
+        if (scaling.attention_factor > 0.0f) {
+            attention_factor = scaling.attention_factor;
+        } else if (factor <= 1.0f) {
+            attention_factor = 1.0f;
+        } else {
+            attention_factor = std::sqrt(1.0f + std::log(factor) / std::log(static_cast<f32>(orig_max)));
+        }
+
+        const bool use_long = seq_len > 0 && seq_len > orig_max;
+        const auto& factors = use_long ? scaling.long_factor : scaling.short_factor;
+        if (static_cast<index_t>(factors.size()) != n_freq) {
+            throw ValueError("LongRoPE long_factor/short_factor must have length head_dim/2");
+        }
+        for (index_t j = 0; j < n_freq; ++j) {
+            const f32 ext = factors[static_cast<std::size_t>(j)];
+            inv_freq[j] =
+                1.0f / (ext * std::pow(rope_theta, static_cast<f32>(2 * j) / static_cast<f32>(dim)));
         }
         if (attention_factor_out) *attention_factor_out = attention_factor;
         return;

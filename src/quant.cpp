@@ -323,12 +323,46 @@ void gemv_f32_i4(const f32* x, const QuantMatrix4& b, f32* y) {
 
     std::memset(y, 0, static_cast<std::size_t>(N) * sizeof(f32));
 
+    // Two-pass friendly structure: accumulate unscaled int4*x into y, then
+    // for each group apply scales. For correctness with per-(g,n) scales we
+    // must scale inside the k-loop (scale changes every group).
     for (index_t k = 0; k < K; ++k) {
         const f32 xk = x[k];
         const index_t g = k / gs;
         const f32* scale_row = scale + g * N;
         const std::uint8_t* prow = packed + k * row_bytes;
         index_t n = 0;
+#if NANOLLM_HAS_NEON
+        const float32x4_t xk_v = vdupq_n_f32(xk);
+        for (; n + 7 < N; n += 8) {
+            // 4 packed bytes → 8 nibbles
+            const std::uint8_t b0 = prow[n / 2];
+            const std::uint8_t b1 = prow[n / 2 + 1];
+            const std::uint8_t b2 = prow[n / 2 + 2];
+            const std::uint8_t b3 = prow[n / 2 + 3];
+            alignas(16) f32 qf[8] = {
+                static_cast<f32>(i4_from_nibble(b0)),
+                static_cast<f32>(i4_from_nibble(b0 >> 4)),
+                static_cast<f32>(i4_from_nibble(b1)),
+                static_cast<f32>(i4_from_nibble(b1 >> 4)),
+                static_cast<f32>(i4_from_nibble(b2)),
+                static_cast<f32>(i4_from_nibble(b2 >> 4)),
+                static_cast<f32>(i4_from_nibble(b3)),
+                static_cast<f32>(i4_from_nibble(b3 >> 4)),
+            };
+            float32x4_t q0 = vld1q_f32(qf);
+            float32x4_t q1 = vld1q_f32(qf + 4);
+            float32x4_t s0 = vld1q_f32(scale_row + n);
+            float32x4_t s1 = vld1q_f32(scale_row + n + 4);
+            float32x4_t y0 = vld1q_f32(y + n);
+            float32x4_t y1 = vld1q_f32(y + n + 4);
+            // y += (scale * q) * xk
+            y0 = vmlaq_f32(y0, xk_v, vmulq_f32(s0, q0));
+            y1 = vmlaq_f32(y1, xk_v, vmulq_f32(s1, q1));
+            vst1q_f32(y + n, y0);
+            vst1q_f32(y + n + 4, y1);
+        }
+#endif
         for (; n + 1 < N; n += 2) {
             const std::uint8_t byte = prow[n / 2];
             const std::int8_t q0 = i4_from_nibble(byte);
@@ -495,6 +529,40 @@ void matmul_f32_i4(const Tensor& a, const QuantMatrix4& b, Tensor& out) {
 Tensor matmul_f32_i4(const Tensor& a, const QuantMatrix4& b) {
     Tensor out;
     matmul_f32_i4(a, b, out);
+    return out;
+}
+
+void embedding_lookup_i8(const QuantMatrix& emb, index_t token_id, Tensor& out) {
+    emb.validate();
+    if (token_id < 0 || token_id >= emb.rows) {
+        throw IndexError("embedding token id out of range");
+    }
+    if (out.ndim() != 1 || out.size(0) != emb.cols || !out.is_contiguous()) {
+        out = Tensor::empty({emb.cols});
+    }
+    const std::int8_t* row = emb.q.data() + token_id * emb.cols;
+    const f32* scale = emb.scale.data();
+    f32* o = out.data();
+    index_t d = 0;
+#if NANOLLM_HAS_NEON
+    for (; d + 15 < emb.cols; d += 16) {
+        float32x4_t q0, q1, q2, q3;
+        load_i8x8_as_f32(row + d, q0, q1);
+        load_i8x8_as_f32(row + d + 8, q2, q3);
+        vst1q_f32(o + d, vmulq_f32(q0, vld1q_f32(scale + d)));
+        vst1q_f32(o + d + 4, vmulq_f32(q1, vld1q_f32(scale + d + 4)));
+        vst1q_f32(o + d + 8, vmulq_f32(q2, vld1q_f32(scale + d + 8)));
+        vst1q_f32(o + d + 12, vmulq_f32(q3, vld1q_f32(scale + d + 12)));
+    }
+#endif
+    for (; d < emb.cols; ++d) {
+        o[d] = static_cast<f32>(row[d]) * scale[d];
+    }
+}
+
+Tensor embedding_lookup_i8(const QuantMatrix& emb, index_t token_id) {
+    Tensor out;
+    embedding_lookup_i8(emb, token_id, out);
     return out;
 }
 

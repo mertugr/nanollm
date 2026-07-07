@@ -134,7 +134,11 @@ void QuantLayerWeights::validate(const ModelConfig& config) const {
 
 void QuantModelWeights::validate(const ModelConfig& config) const {
     validate_model_config(config);
-    require_shape(tok_embeddings, Shape{config.vocab_size, config.dim}, "tok_embeddings");
+    if (emb_quantized) {
+        require_quant_shape(tok_embeddings_q, config.vocab_size, config.dim, "tok_embeddings_q");
+    } else {
+        require_shape(tok_embeddings, Shape{config.vocab_size, config.dim}, "tok_embeddings");
+    }
     require_shape(final_norm, Shape{config.dim}, "final_norm");
     require_quant_shape(lm_head, config.dim, config.vocab_size, "lm_head");
     if (static_cast<index_t>(layers.size()) != config.n_layers) {
@@ -201,9 +205,15 @@ ModelWeights make_synthetic_weights(const ModelConfig& config, std::uint32_t see
     return weights;
 }
 
-QuantModelWeights quantize_model_weights(const ModelWeights& weights) {
+QuantModelWeights quantize_model_weights(const ModelWeights& weights, bool quantize_embeddings) {
     QuantModelWeights out;
-    out.tok_embeddings = weights.tok_embeddings.clone();
+    out.emb_quantized = quantize_embeddings;
+    if (quantize_embeddings) {
+        // Store as [vocab, dim] int8 per-column (same layout as other [in,out] matrices).
+        out.tok_embeddings_q = quantize_matrix_per_column(weights.tok_embeddings);
+    } else {
+        out.tok_embeddings = weights.tok_embeddings.clone();
+    }
     out.final_norm = weights.final_norm.clone();
     out.lm_head = quantize_matrix_per_column(weights.lm_head);
     out.layers.resize(weights.layers.size());
@@ -229,7 +239,11 @@ QuantModelWeights quantize_model_weights(const ModelWeights& weights) {
 ModelWeights dequantize_model_weights(const QuantModelWeights& qweights, const ModelConfig& config) {
     (void)config;
     ModelWeights out;
-    out.tok_embeddings = qweights.tok_embeddings.clone();
+    if (qweights.emb_quantized) {
+        out.tok_embeddings = dequantize_matrix(qweights.tok_embeddings_q);
+    } else {
+        out.tok_embeddings = qweights.tok_embeddings.clone();
+    }
     out.final_norm = qweights.final_norm.clone();
     out.lm_head = dequantize_matrix(qweights.lm_head);
     out.layers.resize(qweights.layers.size());

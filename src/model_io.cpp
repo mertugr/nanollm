@@ -95,6 +95,17 @@ void write_config(std::ostream& out, const ModelConfig& config, WeightFormat wei
     write_pod<f32>(out, config.rope_scaling.mscale);
     write_pod<f32>(out, config.rope_scaling.mscale_all_dim);
     write_pod<std::uint8_t>(out, config.rope_scaling.yarn_truncate ? 1 : 0);
+    // v6 longrope factor tables
+    write_pod<std::uint32_t>(out, static_cast<std::uint32_t>(config.rope_scaling.long_factor.size()));
+    if (!config.rope_scaling.long_factor.empty()) {
+        write_bytes(out, config.rope_scaling.long_factor.data(),
+                    config.rope_scaling.long_factor.size() * sizeof(f32));
+    }
+    write_pod<std::uint32_t>(out, static_cast<std::uint32_t>(config.rope_scaling.short_factor.size()));
+    if (!config.rope_scaling.short_factor.empty()) {
+        write_bytes(out, config.rope_scaling.short_factor.data(),
+                    config.rope_scaling.short_factor.size() * sizeof(f32));
+    }
 }
 
 void write_quant_matrix(std::ostream& out, const QuantMatrix& qm) {
@@ -218,6 +229,18 @@ ConfigHeader read_config_fields(std::istream& in, std::uint32_t version) {
         config.rope_scaling.mscale_all_dim = read_pod<f32>(in);
         config.rope_scaling.yarn_truncate = read_pod<std::uint8_t>(in) != 0;
     }
+    if (version >= 6) {
+        const auto n_long = read_pod<std::uint32_t>(in);
+        config.rope_scaling.long_factor.resize(n_long);
+        if (n_long > 0) {
+            read_bytes(in, config.rope_scaling.long_factor.data(), n_long * sizeof(f32));
+        }
+        const auto n_short = read_pod<std::uint32_t>(in);
+        config.rope_scaling.short_factor.resize(n_short);
+        if (n_short > 0) {
+            read_bytes(in, config.rope_scaling.short_factor.data(), n_short * sizeof(f32));
+        }
+    }
     validate_model_config(config);
     return hdr;
 }
@@ -278,7 +301,12 @@ void save_model_int8(const std::string& path, const ModelConfig& config, const Q
     write_pod<std::uint32_t>(out, kModelFormatVersion);
     write_config(out, config, WeightFormat::Int8PerColumn);
 
-    write_tensor(out, qweights.tok_embeddings);
+    write_pod<std::uint8_t>(out, qweights.emb_quantized ? 1 : 0);
+    if (qweights.emb_quantized) {
+        write_quant_matrix(out, qweights.tok_embeddings_q);
+    } else {
+        write_tensor(out, qweights.tok_embeddings);
+    }
     for (const auto& layer : qweights.layers) {
         write_tensor(out, layer.attn_norm);
         write_quant_matrix(out, layer.wq);
@@ -360,7 +388,18 @@ ModelFile load_model(const std::string& path) {
     file.weight_format = hdr.weight_format;
 
     if (file.weight_format == WeightFormat::Int8PerColumn) {
-        file.qweights.tok_embeddings = read_tensor(in);
+        // v6+: emb quant flag precedes embeddings payload.
+        if (version >= 6) {
+            file.qweights.emb_quantized = read_pod<std::uint8_t>(in) != 0;
+            if (file.qweights.emb_quantized) {
+                file.qweights.tok_embeddings_q = read_quant_matrix(in);
+            } else {
+                file.qweights.tok_embeddings = read_tensor(in);
+            }
+        } else {
+            file.qweights.emb_quantized = false;
+            file.qweights.tok_embeddings = read_tensor(in);
+        }
         file.qweights.layers.resize(static_cast<std::size_t>(file.config.n_layers));
         for (auto& layer : file.qweights.layers) {
             layer.attn_norm = read_tensor(in);

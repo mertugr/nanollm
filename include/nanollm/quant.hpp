@@ -68,6 +68,11 @@ void matmul_f32_i4(const Tensor& a, const QuantMatrix4& b, Tensor& out);
 Tensor matmul_f32_i4(const Tensor& a, const QuantMatrix4& b);
 void linear_i4(const Tensor& x_vec, const QuantMatrix4& weight, Tensor& out_vec);
 
+// Embedding row lookup for int8 matrix stored as [vocab=rows, dim=cols] with per-column scales.
+// out[d] = q[token, d] * scale[d]
+void embedding_lookup_i8(const QuantMatrix& emb, index_t token_id, Tensor& out);
+Tensor embedding_lookup_i8(const QuantMatrix& emb, index_t token_id);
+
 // Nibble helpers (public for tests).
 inline std::int8_t i4_from_nibble(std::uint8_t nibble) {
     nibble &= 0x0Fu;

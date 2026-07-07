@@ -23,6 +23,7 @@ struct ModelMeta {
     bool has_chat_template = false;
     std::string chat_template_path;
     std::string rope_layout;  // "interleaved" | "half" (sidecar policy for C-4)
+    std::string default_system;  // optional instruct default system prompt
     std::vector<index_t> special_token_ids;
 };
 

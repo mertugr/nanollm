@@ -76,6 +76,7 @@ ModelMeta load_meta_txt(const std::string& path) {
         else if (key == "stop_token_ids") meta.stop_token_ids = parse_id_list(val);
         else if (key == "has_chat_template") meta.has_chat_template = (val != "0");
         else if (key == "rope_layout") meta.rope_layout = val;
+        else if (key == "default_system") meta.default_system = val;
         else if (key == "special_token_ids") meta.special_token_ids = parse_id_list(val);
     }
     if (meta.stop_token_ids.empty()) {

@@ -10,7 +10,7 @@ from typing import BinaryIO, Iterable
 import numpy as np
 
 NLLM_MAGIC = b"NLLM"
-NLLM_VERSION = 5
+NLLM_VERSION = 6
 NTOK_MAGIC = b"NTOK"
 NTOK_VERSION = 4
 MAX_DIMS = 4
@@ -73,6 +73,8 @@ def write_model(
     rope_mscale: float = 0.0,
     rope_mscale_all_dim: float = 0.0,
     rope_yarn_truncate: bool = True,
+    rope_long_factor: list[float] | None = None,
+    rope_short_factor: list[float] | None = None,
 ) -> None:
     if tok_embeddings.shape != (vocab_size, dim):
         raise ValueError(
@@ -115,6 +117,14 @@ def write_model(
         out.write(struct.pack("<f", float(rope_mscale)))
         out.write(struct.pack("<f", float(rope_mscale_all_dim)))
         out.write(struct.pack("<B", 1 if rope_yarn_truncate else 0))
+        lf = list(rope_long_factor or [])
+        sf = list(rope_short_factor or [])
+        out.write(struct.pack("<I", len(lf)))
+        if lf:
+            out.write(np.asarray(lf, dtype=np.float32).tobytes(order="C"))
+        out.write(struct.pack("<I", len(sf)))
+        if sf:
+            out.write(np.asarray(sf, dtype=np.float32).tobytes(order="C"))
         write_tensor(out, tok_embeddings)
         for layer in layers:
             for key in ("attn_norm", "wq", "wk", "wv"):
@@ -226,7 +236,7 @@ def write_meta(path: Path, meta: dict) -> None:
     for key in (
         "source", "model_id", "arch", "chat_family", "tokenizer_backend",
         "add_bos", "add_dummy_prefix", "vocab_size", "bos_token_id", "eos_token_id",
-        "unk_token_id", "pad_token_id", "rope_layout",
+        "unk_token_id", "pad_token_id", "rope_layout", "default_system",
     ):
         if key in meta and meta[key] is not None:
             val = meta[key]

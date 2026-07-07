@@ -1,0 +1,41 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake g++ python3
+      - name: Configure & build
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j$(nproc)
+      - name: Unit tests
+        run: ./build/nanollm_tests
+      - name: Synthetic smoke
+        run: |
+          ./build/nanollm write-synthetic --model-out /tmp/t.nanollm --tokenizer-out /tmp/t.nllmtok
+          ./build/nanollm encode --tokenizer /tmp/t.nllmtok --prompt "hello you"
+          ./build/nanollm quantize --model-in /tmp/t.nanollm --model-out /tmp/t8.nanollm --bits 8
+          ./build/nanollm quantize --model-in /tmp/t.nanollm --model-out /tmp/t8e.nanollm --bits 8 --quantize-embeddings
+          ./build/nanollm quantize --model-in /tmp/t.nanollm --model-out /tmp/t4.nanollm --bits 4
+          ./build/nanollm generate --model /tmp/t8.nanollm --tokenizer /tmp/t.nllmtok --prompt "hello you" --max-tokens 8 --temperature 0
+          ./build/nanollm generate --model /tmp/t8e.nanollm --tokenizer /tmp/t.nllmtok --prompt "hello you" --max-tokens 8 --temperature 0
+          ./build/nanollm generate --model /tmp/t4.nanollm --tokenizer /tmp/t.nllmtok --prompt "hello you" --max-tokens 8 --temperature 0
+      - name: Python export writer unit
+        run: python3 tools/test_export_writer.py
+      - name: llama2c encode parity script (skip if no models)
+        run: |
+          if [[ -f models/tiny/stories15M.nllmtok ]]; then
+            ./tools/llama2c_encode_parity.sh
+          else
+            echo "skip: no stories15M artifacts in CI"
+          fi

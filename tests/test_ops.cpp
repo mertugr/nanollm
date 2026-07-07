@@ -1,4 +1,5 @@
 #include "nanollm/ops.hpp"
+#include "nanollm/weights.hpp"
 #include "nanollm/tensor.hpp"
 #include "test_harness.hpp"
 
@@ -399,4 +400,36 @@ NANOLLM_TEST(ops_rope_yarn_attention_factor_scales_rotation) {
     rope_inplace(b, 7, 10000.0f, RopeLayout::Half, yarn, 2048, 8);
     // Not equal to a; attention_factor multiplies cos/sin.
     EXPECT_TRUE(max_abs_diff(a, b) > 1e-4f);
+}
+
+NANOLLM_TEST(ops_rope_longrope_switches_factors_by_seq_len) {
+    const index_t dim = 8;
+    const index_t nfreq = 4;
+    RopeScaling sc{};
+    sc.type = RopeScalingType::Longrope;
+    sc.original_max_position_embeddings = 100;
+    sc.factor = 2.0f;
+    sc.short_factor = {1.0f, 1.0f, 1.0f, 1.0f};
+    sc.long_factor = {2.0f, 2.0f, 2.0f, 2.0f};
+    f32 inv_s[4], inv_l[4], af = 0;
+    compute_rope_inv_freq(inv_s, dim, 10000.0f, sc, 200, /*seq_len=*/50, &af);
+    compute_rope_inv_freq(inv_l, dim, 10000.0f, sc, 200, /*seq_len=*/150, &af);
+    // long factors double the denominator → inv_freq halves
+    for (index_t j = 0; j < nfreq; ++j) {
+        EXPECT_TRUE(std::fabs(inv_l[j] * 2.0f - inv_s[j]) < 1e-5f * std::max(1.0f, std::fabs(inv_s[j])));
+    }
+}
+
+NANOLLM_TEST(ops_matmul_thread_env_smoke) {
+    // Ensure multi-thread path produces same result as single-thread for a larger matmul.
+    setenv("NANOLLM_NUM_THREADS", "1", 1);
+    Tensor a = Tensor::empty({4, 128});
+    Tensor b = Tensor::empty({128, 256});
+    fill_synthetic(a, 1, 0.01f);
+    fill_synthetic(b, 2, 0.01f);
+    Tensor y1 = matmul(a, b);
+    setenv("NANOLLM_NUM_THREADS", "4", 1);
+    Tensor y4 = matmul(a, b);
+    EXPECT_TRUE(max_abs_diff(y1, y4) < 1e-4f);
+    setenv("NANOLLM_NUM_THREADS", "1", 1);
 }

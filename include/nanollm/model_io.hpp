@@ -13,7 +13,8 @@ inline constexpr char kModelMagic[4] = {'N', 'L', 'L', 'M'};
 // v3: weight_format after rope_layout (0=f32, 1=int8 per-column, 2=int4 grouped)
 // v4: has_qkv_bias after weight_format; optional bq/bk/bv per layer after wv
 // v5: rope_scaling block after has_qkv_bias
-inline constexpr std::uint32_t kModelFormatVersion = 5;
+// v6: longrope factor vectors + int8 emb quant flag
+inline constexpr std::uint32_t kModelFormatVersion = 6;
 
 enum class WeightFormat : std::uint8_t {
     F32 = 0,

@@ -54,7 +54,7 @@ def resolve_rope_type(cfg) -> str:
             pass
     return "default"
 
-SUPPORTED_ARCH = {"LlamaForCausalLM", "Qwen2ForCausalLM"}
+SUPPORTED_ARCH = {"LlamaForCausalLM", "Qwen2ForCausalLM", "MistralForCausalLM", "Phi3ForCausalLM"}
 
 
 def _require_hf():
@@ -302,10 +302,10 @@ def export_hf(
     rope_type_l = (rope_type or "default").lower()
     if rope_type_l in ("none", ""):
         rope_type_l = "default"
-    rope_type_map = {"default": 0, "linear": 1, "dynamic": 2, "yarn": 3}
+    rope_type_map = {"default": 0, "linear": 1, "dynamic": 2, "yarn": 3, "longrope": 4}
     if rope_type_l not in rope_type_map:
         raise SystemExit(
-            f"Unsupported rope_type={rope_type!r}. Supported: default, linear, dynamic, yarn."
+            f"Unsupported rope_type={rope_type!r}. Supported: default, linear, dynamic, yarn, longrope."
         )
     rope_scaling_type = rope_type_map[rope_type_l]
     scaling = getattr(cfg, "rope_scaling", None) or {}
@@ -323,6 +323,12 @@ def export_hf(
     rope_mscale = float(scaling.get("mscale") or 0.0)
     rope_mscale_all_dim = float(scaling.get("mscale_all_dim") or 0.0)
     rope_yarn_truncate = bool(scaling.get("truncate", True))
+    def _as_f32_list(v):
+        if v is None: return None
+        if isinstance(v, (list, tuple)): return [float(x) for x in v]
+        return [float(v)]
+    rope_long_factor = _as_f32_list(scaling.get("long_factor"))
+    rope_short_factor = _as_f32_list(scaling.get("short_factor"))
     norm_eps = float(getattr(cfg, "rms_norm_eps", 1e-5))
     tie = bool(getattr(cfg, "tie_word_embeddings", False))
     if not tie and "lm_head.weight" not in state:
@@ -463,6 +469,8 @@ def export_hf(
         rope_mscale=rope_mscale,
         rope_mscale_all_dim=rope_mscale_all_dim,
         rope_yarn_truncate=rope_yarn_truncate,
+        rope_long_factor=rope_long_factor,
+        rope_short_factor=rope_short_factor,
     )
     write_tokenizer(
         tok_out,
@@ -504,6 +512,12 @@ def export_hf(
         "norm_eps": norm_eps,
         "tie_embeddings": tie,
         "has_qkv_bias": has_qkv_bias,
+        "default_system": (
+            "You are a helpful assistant."
+            if ("qwen" in model_id.lower() or "smollm" in model_id.lower()
+                or _infer_chat_family(model_id, tokenizer) == "chatml")
+            else ""
+        ),
         "rope_scaling_type": rope_type_l,
         "rope_scaling_factor": rope_scaling_factor,
         "rope_original_max_position_embeddings": rope_original_max,

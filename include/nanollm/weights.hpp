@@ -56,7 +56,9 @@ struct QuantLayerWeights {
 };
 
 struct QuantModelWeights {
-    Tensor tok_embeddings;  // [vocab, dim] f32
+    Tensor tok_embeddings;  // [vocab, dim] f32 when !emb_quantized
+    QuantMatrix tok_embeddings_q;  // used when emb_quantized
+    bool emb_quantized = false;
     std::vector<QuantLayerWeights> layers;
     Tensor final_norm;  // [dim] f32
     QuantMatrix lm_head;
@@ -98,7 +100,7 @@ void fill_synthetic(Tensor& tensor, std::uint32_t seed, f32 scale = 0.02f);
 
 ModelWeights make_synthetic_weights(const ModelConfig& config, std::uint32_t seed = 0xC0FFEE);
 
-QuantModelWeights quantize_model_weights(const ModelWeights& weights);
+QuantModelWeights quantize_model_weights(const ModelWeights& weights, bool quantize_embeddings = false);
 ModelWeights dequantize_model_weights(const QuantModelWeights& qweights, const ModelConfig& config);
 
 Quant4ModelWeights quantize_model_weights_int4(const ModelWeights& weights,
