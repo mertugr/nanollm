@@ -45,6 +45,10 @@ void linear(const Tensor& x_vec, const QuantMatrix& weight, Tensor& out_vec) {
     linear_i8(contiguous_vec(x_vec, weight.rows), weight, out_vec);
 }
 
+void linear(const Tensor& x_vec, const QuantMatrix4& weight, Tensor& out_vec) {
+    linear_i4(contiguous_vec(x_vec, weight.rows), weight, out_vec);
+}
+
 f32 dot_stride(const f32* a, const f32* b, index_t n) {
     f32 sum = 0.0f;
     index_t i = 0;
@@ -315,9 +319,125 @@ void transformer_block_forward(const Tensor& x,
     swiglu_ffn(scratch.attn_out, weights, config, scratch, out);
 }
 
+
+void attention_decode(const Tensor& x,
+                      const Quant4LayerWeights& weights,
+                      const ModelConfig& config,
+                      index_t layer,
+                      index_t pos,
+                      KVCache& cache,
+                      ForwardScratch& scratch,
+                      Tensor& out) {
+    const index_t dim = config.dim;
+    const index_t head_dim = config.head_dim();
+    const index_t n_heads = config.n_heads;
+    const index_t n_kv_heads = config.n_kv_heads;
+    const index_t groups = config.kv_head_groups();
+    const f32 scale = 1.0f / std::sqrt(static_cast<f32>(head_dim));
+
+    if (pos < 0 || pos >= config.context_len) {
+        throw IndexError("attention position out of range");
+    }
+    if (cache.seq_len() != pos) {
+        throw ValueError("attention_decode requires pos == cache.seq_len()");
+    }
+    if (out.shape() != Shape{dim} || !out.is_contiguous()) {
+        out = Tensor::empty({dim});
+    }
+
+    const Tensor x_in = contiguous_vec(x, dim);
+    rmsnorm(x_in, weights.attn_norm, scratch.x_norm, config.norm_eps);
+    linear(scratch.x_norm, weights.wq, scratch.q);
+    linear(scratch.x_norm, weights.wk, scratch.k);
+    linear(scratch.x_norm, weights.wv, scratch.v);
+
+    Tensor q_heads = scratch.q.view({n_heads, head_dim});
+    Tensor k_heads = scratch.k.view({n_kv_heads, head_dim});
+    Tensor v_heads = scratch.v.view({n_kv_heads, head_dim});
+    rope_inplace(q_heads, pos, config.rope_theta, config.rope_layout);
+    rope_inplace(k_heads, pos, config.rope_theta, config.rope_layout);
+    cache.write(layer, pos, k_heads, v_heads);
+
+    const Tensor k_all = cache.k_upto(layer, pos);
+    const Tensor v_all = cache.v_upto(layer, pos);
+    const index_t tlen = pos + 1;
+    const f32* k_base = k_all.data();
+    const f32* v_base = v_all.data();
+    const index_t kv_stride = n_kv_heads * head_dim;
+
+    Tensor score_view = scratch.scores.slice(0, 0, tlen);
+    f32* scores = score_view.data();
+    for (index_t h = 0; h < n_heads; ++h) {
+        const index_t kv_h = h / groups;
+        const f32* q_h = scratch.q.data() + h * head_dim;
+        for (index_t t = 0; t < tlen; ++t) {
+            const f32* k_t = k_base + t * kv_stride + kv_h * head_dim;
+            scores[t] = dot_stride(q_h, k_t, head_dim) * scale;
+        }
+        softmax_inplace(score_view);
+
+        f32* out_h = scratch.attn_heads.data() + h * head_dim;
+        std::memset(out_h, 0, static_cast<std::size_t>(head_dim) * sizeof(f32));
+        for (index_t t = 0; t < tlen; ++t) {
+            const f32 p = scores[t];
+            const f32* v_t = v_base + t * kv_stride + kv_h * head_dim;
+            index_t d = 0;
+            for (; d + 3 < head_dim; d += 4) {
+                out_h[d] += p * v_t[d];
+                out_h[d + 1] += p * v_t[d + 1];
+                out_h[d + 2] += p * v_t[d + 2];
+                out_h[d + 3] += p * v_t[d + 3];
+            }
+            for (; d < head_dim; ++d) {
+                out_h[d] += p * v_t[d];
+            }
+        }
+    }
+
+    linear(scratch.attn_heads, weights.wo, scratch.attn_vec);
+    add(x_in, scratch.attn_vec, out);
+}
+
+void swiglu_ffn(const Tensor& x,
+                const Quant4LayerWeights& weights,
+                const ModelConfig& config,
+                ForwardScratch& scratch,
+                Tensor& out) {
+    const index_t dim = config.dim;
+    if (out.shape() != Shape{dim} || !out.is_contiguous()) {
+        out = Tensor::empty({dim});
+    }
+
+    const Tensor x_in = contiguous_vec(x, dim);
+    rmsnorm(x_in, weights.ffn_norm, scratch.x_norm, config.norm_eps);
+    linear(scratch.x_norm, weights.w_gate, scratch.gate);
+    linear(scratch.x_norm, weights.w_up, scratch.up);
+    silu(scratch.gate, scratch.hidden);
+    mul(scratch.hidden, scratch.up, scratch.hidden);
+    linear(scratch.hidden, weights.w_down, scratch.ffn_out);
+    add(x_in, scratch.ffn_out, out);
+}
+
+void transformer_block_forward(const Tensor& x,
+                               const Quant4LayerWeights& weights,
+                               const ModelConfig& config,
+                               index_t layer,
+                               index_t pos,
+                               KVCache& cache,
+                               ForwardScratch& scratch,
+                               Tensor& out) {
+    const index_t dim = config.dim;
+    if (out.shape() != Shape{dim} || !out.is_contiguous()) {
+        out = Tensor::empty({dim});
+    }
+    scratch.x.copy_from(contiguous_vec(x, dim));
+    attention_decode(scratch.x, weights, config, layer, pos, cache, scratch, scratch.attn_out);
+    swiglu_ffn(scratch.attn_out, weights, config, scratch, out);
+}
+
 LlamaModel::LlamaModel(ModelConfig config, ModelWeights weights)
     : config_(config),
-      use_int8_(false),
+      kind_(ModelWeightKind::F32),
       weights_(std::move(weights)),
       cache_(config_, config_.context_len),
       scratch_(ForwardScratch::make(config_)) {
@@ -326,11 +446,20 @@ LlamaModel::LlamaModel(ModelConfig config, ModelWeights weights)
 
 LlamaModel::LlamaModel(ModelConfig config, QuantModelWeights qweights)
     : config_(config),
-      use_int8_(true),
+      kind_(ModelWeightKind::Int8),
       qweights_(std::move(qweights)),
       cache_(config_, config_.context_len),
       scratch_(ForwardScratch::make(config_)) {
     qweights_.validate(config_);
+}
+
+LlamaModel::LlamaModel(ModelConfig config, Quant4ModelWeights q4weights)
+    : config_(config),
+      kind_(ModelWeightKind::Int4),
+      q4weights_(std::move(q4weights)),
+      cache_(config_, config_.context_len),
+      scratch_(ForwardScratch::make(config_)) {
+    q4weights_.validate(config_);
 }
 
 LlamaModel LlamaModel::with_synthetic_weights(ModelConfig config, std::uint32_t seed) {
@@ -344,26 +473,43 @@ LlamaModel LlamaModel::with_synthetic_int8_weights(ModelConfig config, std::uint
     return LlamaModel(std::move(config), std::move(qweights));
 }
 
+LlamaModel LlamaModel::with_synthetic_int4_weights(ModelConfig config, std::uint32_t seed,
+                                                   index_t group_size) {
+    auto weights = make_synthetic_weights(config, seed);
+    auto q4 = quantize_model_weights_int4(weights, group_size);
+    return LlamaModel(std::move(config), std::move(q4));
+}
+
 LlamaModel LlamaModel::load(const std::string& path) {
     auto file = load_model(path);
     if (file.weight_format == WeightFormat::Int8PerColumn) {
         return LlamaModel(std::move(file.config), std::move(file.qweights));
     }
+    if (file.weight_format == WeightFormat::Int4Grouped) {
+        return LlamaModel(std::move(file.config), std::move(file.q4weights));
+    }
     return LlamaModel(std::move(file.config), std::move(file.weights));
 }
 
 const ModelWeights& LlamaModel::weights() const {
-    if (use_int8_) {
-        throw ValueError("model uses int8 weights; call quant_weights() or dequantize for f32 view");
+    if (kind_ != ModelWeightKind::F32) {
+        throw ValueError("model does not use f32 weights; call quant_weights()/quant4_weights()");
     }
     return weights_;
 }
 
 const QuantModelWeights& LlamaModel::quant_weights() const {
-    if (!use_int8_) {
-        throw ValueError("model uses f32 weights; call weights()");
+    if (kind_ != ModelWeightKind::Int8) {
+        throw ValueError("model does not use int8 weights");
     }
     return qweights_;
+}
+
+const Quant4ModelWeights& LlamaModel::quant4_weights() const {
+    if (kind_ != ModelWeightKind::Int4) {
+        throw ValueError("model does not use int4 weights");
+    }
+    return q4weights_;
 }
 
 void LlamaModel::reset_cache() { cache_.reset(); }
@@ -384,8 +530,11 @@ Tensor LlamaModel::forward_layer(index_t layer, const Tensor& x, index_t pos) {
     }
     ensure_cache_ready(pos);
     Tensor out = Tensor::empty({config_.dim});
-    if (use_int8_) {
+    if (kind_ == ModelWeightKind::Int8) {
         transformer_block_forward(x, qweights_.layers[static_cast<std::size_t>(layer)], config_, layer,
+                                  pos, cache_, scratch_, out);
+    } else if (kind_ == ModelWeightKind::Int4) {
+        transformer_block_forward(x, q4weights_.layers[static_cast<std::size_t>(layer)], config_, layer,
                                   pos, cache_, scratch_, out);
     } else {
         transformer_block_forward(x, weights_.layers[static_cast<std::size_t>(layer)], config_, layer,
@@ -400,37 +549,34 @@ Tensor LlamaModel::forward_token(index_t token_id, index_t pos) {
         throw IndexError("token id out of range");
     }
 
-    const Tensor& emb = use_int8_ ? qweights_.tok_embeddings : weights_.tok_embeddings;
+    const Tensor& emb = (kind_ == ModelWeightKind::Int8) ? qweights_.tok_embeddings
+                      : (kind_ == ModelWeightKind::Int4) ? q4weights_.tok_embeddings
+                                                         : weights_.tok_embeddings;
     const Tensor embedded = embedding_lookup(emb, {token_id});
     scratch_.x.copy_from(embedded.view({config_.dim}));
 
     for (index_t layer = 0; layer < config_.n_layers; ++layer) {
-        if (use_int8_) {
-            transformer_block_forward(scratch_.x,
-                                      qweights_.layers[static_cast<std::size_t>(layer)],
-                                      config_,
-                                      layer,
-                                      pos,
-                                      cache_,
-                                      scratch_,
-                                      scratch_.ffn_out);
+        if (kind_ == ModelWeightKind::Int8) {
+            transformer_block_forward(scratch_.x, qweights_.layers[static_cast<std::size_t>(layer)],
+                                      config_, layer, pos, cache_, scratch_, scratch_.ffn_out);
+        } else if (kind_ == ModelWeightKind::Int4) {
+            transformer_block_forward(scratch_.x, q4weights_.layers[static_cast<std::size_t>(layer)],
+                                      config_, layer, pos, cache_, scratch_, scratch_.ffn_out);
         } else {
-            transformer_block_forward(scratch_.x,
-                                      weights_.layers[static_cast<std::size_t>(layer)],
-                                      config_,
-                                      layer,
-                                      pos,
-                                      cache_,
-                                      scratch_,
-                                      scratch_.ffn_out);
+            transformer_block_forward(scratch_.x, weights_.layers[static_cast<std::size_t>(layer)],
+                                      config_, layer, pos, cache_, scratch_, scratch_.ffn_out);
         }
         scratch_.x.copy_from(scratch_.ffn_out);
     }
 
-    const Tensor& final_norm = use_int8_ ? qweights_.final_norm : weights_.final_norm;
+    const Tensor& final_norm = (kind_ == ModelWeightKind::Int8) ? qweights_.final_norm
+                             : (kind_ == ModelWeightKind::Int4) ? q4weights_.final_norm
+                                                                : weights_.final_norm;
     rmsnorm(scratch_.x, final_norm, scratch_.x_norm, config_.norm_eps);
-    if (use_int8_) {
+    if (kind_ == ModelWeightKind::Int8) {
         linear(scratch_.x_norm, qweights_.lm_head, scratch_.logits);
+    } else if (kind_ == ModelWeightKind::Int4) {
+        linear(scratch_.x_norm, q4weights_.lm_head, scratch_.logits);
     } else {
         linear(scratch_.x_norm, weights_.lm_head, scratch_.logits);
     }

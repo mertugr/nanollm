@@ -10,7 +10,7 @@ No external ML or math libraries at runtime — tensors, ops, attention, KV cach
 - Phase 2: `.nanollm` weights I/O, tokenizer, sampler, `generate`, CLI
 - Phase 3: small real checkpoints (default: Karpathy `stories15M`), SentencePiece `▁` + score BPE, export tools
 - Phase 3.1: strong Hugging Face export/parity path, chat families, multi-stop tokens, `encode`/`dump-logits`
-- Phase 4 (partial): **int8 weight quantization** (per-output-column scales; linears only; norms/embeddings stay f32)
+- Phase 4: **int8** (per-column) and **int4** (group-wise, default gs=32) weight quantization; linears only; norms/embeddings stay f32
 
 ## Int8 quantized weights (Phase 4)
 
@@ -21,12 +21,15 @@ Token embeddings and RMSNorm weights remain **f32** for accuracy. Activations st
 
 ```bash
 # from an f32 .nanollm checkpoint
-./build/nanollm quantize --model-in model.nanollm --model-out model.int8.nanollm
+./build/nanollm quantize --model-in model.nanollm --model-out model.int8.nanollm --bits 8
+./build/nanollm quantize --model-in model.nanollm --model-out model.int4.nanollm --bits 4 --group-size 32
 
 # run (same CLI as f32)
-./build/nanollm generate --model model.int8.nanollm --tokenizer model.nllmtok \
+./build/nanollm generate --model model.int4.nanollm --tokenizer model.nllmtok \
   --prompt "Once upon a time" --max-tokens 64 --temperature 0
 ```
+
+**int4** uses symmetric group-wise scales along the input dim (`group_size`, default 32), packed two nibbles/byte (`q ∈ [-8,7]`). Expect coarser error than int8; use int8 when you need near-f32 greedy text on tiny models.
 
 On `stories15M`, greedy (`--temperature 0`) text matches the f32 baseline for the standard demo prompt.
 Format: `.nanollm` **v3** with `weight_format=Int8PerColumn`. Re-export/quantize after pulling.

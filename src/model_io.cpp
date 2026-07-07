@@ -117,6 +117,45 @@ QuantMatrix read_quant_matrix(std::istream& in) {
     return qm;
 }
 
+void write_quant_matrix4(std::ostream& out, const QuantMatrix4& qm) {
+    qm.validate();
+    write_pod<std::int64_t>(out, qm.rows);
+    write_pod<std::int64_t>(out, qm.cols);
+    write_pod<std::int64_t>(out, qm.group_size);
+    const auto n_scale = static_cast<std::uint64_t>(qm.scale.size());
+    write_pod<std::uint64_t>(out, n_scale);
+    if (n_scale > 0) {
+        write_bytes(out, qm.scale.data(), static_cast<std::size_t>(n_scale) * sizeof(f32));
+    }
+    const auto n_packed = static_cast<std::uint64_t>(qm.packed.size());
+    write_pod<std::uint64_t>(out, n_packed);
+    if (n_packed > 0) {
+        write_bytes(out, qm.packed.data(), static_cast<std::size_t>(n_packed));
+    }
+}
+
+QuantMatrix4 read_quant_matrix4(std::istream& in) {
+    QuantMatrix4 qm;
+    qm.rows = read_pod<std::int64_t>(in);
+    qm.cols = read_pod<std::int64_t>(in);
+    qm.group_size = read_pod<std::int64_t>(in);
+    if (qm.rows < 0 || qm.cols < 0 || qm.group_size <= 0) {
+        throw IoError("invalid quant4 matrix header");
+    }
+    const auto n_scale = read_pod<std::uint64_t>(in);
+    qm.scale.resize(static_cast<std::size_t>(n_scale));
+    if (n_scale > 0) {
+        read_bytes(in, qm.scale.data(), static_cast<std::size_t>(n_scale) * sizeof(f32));
+    }
+    const auto n_packed = read_pod<std::uint64_t>(in);
+    qm.packed.resize(static_cast<std::size_t>(n_packed));
+    if (n_packed > 0) {
+        read_bytes(in, qm.packed.data(), static_cast<std::size_t>(n_packed));
+    }
+    qm.validate();
+    return qm;
+}
+
 struct ConfigHeader {
     ModelConfig config;
     WeightFormat weight_format = WeightFormat::F32;
@@ -145,7 +184,8 @@ ConfigHeader read_config_fields(std::istream& in, std::uint32_t version) {
     }
     if (version >= 3) {
         hdr.weight_format = static_cast<WeightFormat>(read_pod<std::uint8_t>(in));
-        if (hdr.weight_format != WeightFormat::F32 && hdr.weight_format != WeightFormat::Int8PerColumn) {
+        if (hdr.weight_format != WeightFormat::F32 && hdr.weight_format != WeightFormat::Int8PerColumn &&
+            hdr.weight_format != WeightFormat::Int4Grouped) {
             throw IoError("unsupported weight_format in model file");
         }
     } else {
@@ -223,6 +263,39 @@ void save_model_int8(const std::string& path, const ModelConfig& config, const Q
     write_quant_matrix(out, qweights.lm_head);
 }
 
+
+void save_model_int4(const std::string& path, const ModelConfig& config, const Quant4ModelWeights& q4weights) {
+    validate_model_config(config);
+    q4weights.validate(config);
+    if (config.tie_embeddings) {
+        throw ValueError("save_model_int4 requires config.tie_embeddings=false (materialize lm_head first)");
+    }
+
+    std::ofstream out(path, std::ios::binary);
+    if (!out) {
+        throw IoError("unable to open model file for write: " + path);
+    }
+    write_bytes(out, kModelMagic, 4);
+    write_pod<std::uint32_t>(out, kModelFormatVersion);
+    write_config(out, config, WeightFormat::Int4Grouped);
+
+    write_tensor(out, q4weights.tok_embeddings);
+    for (const auto& layer : q4weights.layers) {
+        write_tensor(out, layer.attn_norm);
+        write_quant_matrix4(out, layer.wq);
+        write_quant_matrix4(out, layer.wk);
+        write_quant_matrix4(out, layer.wv);
+        write_quant_matrix4(out, layer.wo);
+        write_tensor(out, layer.ffn_norm);
+        write_quant_matrix4(out, layer.w_gate);
+        write_quant_matrix4(out, layer.w_up);
+        write_quant_matrix4(out, layer.w_down);
+    }
+    write_tensor(out, q4weights.final_norm);
+    write_pod<std::uint8_t>(out, 0);
+    write_quant_matrix4(out, q4weights.lm_head);
+}
+
 ModelFile load_model(const std::string& path) {
     std::ifstream in(path, std::ios::binary);
     if (!in) {
@@ -264,9 +337,34 @@ ModelFile load_model(const std::string& path) {
             throw IoError("int8 model payload must not use tied embeddings flag");
         }
         file.qweights.lm_head = read_quant_matrix(in);
-        // Force config to reflect materialized head.
         file.config.tie_embeddings = false;
         file.qweights.validate(file.config);
+        return file;
+    }
+
+    if (file.weight_format == WeightFormat::Int4Grouped) {
+        file.q4weights.tok_embeddings = read_tensor(in);
+        file.q4weights.layers.resize(static_cast<std::size_t>(file.config.n_layers));
+        for (auto& layer : file.q4weights.layers) {
+            layer.attn_norm = read_tensor(in);
+            layer.wq = read_quant_matrix4(in);
+            layer.wk = read_quant_matrix4(in);
+            layer.wv = read_quant_matrix4(in);
+            layer.wo = read_quant_matrix4(in);
+            layer.ffn_norm = read_tensor(in);
+            layer.w_gate = read_quant_matrix4(in);
+            layer.w_up = read_quant_matrix4(in);
+            layer.w_down = read_quant_matrix4(in);
+        }
+        file.q4weights.final_norm = read_tensor(in);
+        const auto tied = read_pod<std::uint8_t>(in) != 0;
+        if (tied) {
+            throw IoError("int4 model payload must not use tied embeddings flag");
+        }
+        file.q4weights.lm_head = read_quant_matrix4(in);
+        file.q4weights.group_size = file.q4weights.lm_head.group_size;
+        file.config.tie_embeddings = false;
+        file.q4weights.validate(file.config);
         return file;
     }
 

@@ -158,3 +158,84 @@ NANOLLM_TEST(quant_dequantize_model_weights_roundtrip_shape) {
     EXPECT_TRUE(err < 0.001f);
     EXPECT_TRUE(max_abs_diff(back.layers[0].wq, dequantize_matrix(qw.layers[0].wq)) < 1e-6f);
 }
+
+NANOLLM_TEST(quant4_nibble_roundtrip) {
+    for (int v = -8; v <= 7; ++v) {
+        const auto n = i4_to_nibble(static_cast<std::int8_t>(v));
+        EXPECT_TRUE(i4_from_nibble(n) == v);
+    }
+}
+
+NANOLLM_TEST(quant4_reconstruction_and_matmul) {
+    Tensor w = make_matrix(64, 33, 0xBEEFu);  // odd N exercises padding nibble
+    QuantMatrix4 q = quantize_matrix_int4(w, 32);
+    EXPECT_TRUE(q.group_size == 32);
+    EXPECT_TRUE(q.num_groups() == 2);
+    const f32 err = quant4_reconstruction_error(w, q);
+    f32 max_abs = 0.0f;
+    for (index_t i = 0; i < w.numel(); ++i) max_abs = std::max(max_abs, std::fabs(w.data()[i]));
+    // scale = max/8, error <= scale roughly
+    EXPECT_TRUE(err <= max_abs / 8.0f + 1e-5f);
+
+    Tensor a = make_matrix(2, 64, 3);
+    Tensor w_hat = dequantize_matrix4(q);
+    Tensor y_ref = matmul(a, w_hat);
+    Tensor y_q = matmul_f32_i4(a, q);
+    EXPECT_TRUE(max_abs_diff(y_ref, y_q) < 1e-5f);
+}
+
+NANOLLM_TEST(quant4_model_forward_close_to_f32) {
+    ModelConfig cfg = tiny_config();
+    // Prefer dims divisible by group size for cleaner groups.
+    cfg.dim = 32;
+    cfg.ffn_dim = 64;
+    cfg.n_heads = 4;
+    cfg.n_kv_heads = 2;
+    cfg.vocab_size = 48;
+    ModelWeights w = make_synthetic_weights(cfg, 0x1234);
+    Quant4ModelWeights q4 = quantize_model_weights_int4(w, 32);
+    q4.validate(cfg);
+
+    LlamaModel f32_model(cfg, w);
+    LlamaModel i4_model(cfg, q4);
+    EXPECT_TRUE(i4_model.uses_int4_weights());
+
+    const std::vector<index_t> tokens = {1, 4, 7, 2};
+    f32 max_err = 0.0f;
+    int argmax_match = 0;
+    for (index_t pos = 0; pos < static_cast<index_t>(tokens.size()); ++pos) {
+        Tensor lf = f32_model.forward_token(tokens[static_cast<std::size_t>(pos)], pos);
+        Tensor lq = i4_model.forward_token(tokens[static_cast<std::size_t>(pos)], pos);
+        max_err = std::max(max_err, max_abs_diff(lf, lq));
+        index_t af = 0, aq = 0;
+        f32 bf = lf.data()[0], bq = lq.data()[0];
+        for (index_t i = 1; i < lf.numel(); ++i) {
+            if (lf.data()[i] > bf) { bf = lf.data()[i]; af = i; }
+            if (lq.data()[i] > bq) { bq = lq.data()[i]; aq = i; }
+        }
+        if (af == aq) ++argmax_match;
+    }
+    // int4 is coarser than int8; allow larger error but expect mostly matching argmax.
+    EXPECT_TRUE(max_err < 0.5f);
+    EXPECT_TRUE(argmax_match >= 3);
+}
+
+NANOLLM_TEST(quant4_model_io_roundtrip) {
+    ModelConfig cfg = tiny_config();
+    cfg.dim = 32;
+    cfg.ffn_dim = 64;
+    cfg.n_heads = 4;
+    cfg.n_kv_heads = 2;
+    ModelWeights w = make_synthetic_weights(cfg, 7);
+    Quant4ModelWeights q4 = quantize_model_weights_int4(w, 32);
+    const auto path = (std::filesystem::temp_directory_path() / "nanollm_int4_test.nanollm").string();
+    save_model_int4(path, cfg, q4);
+    ModelFile loaded = load_model(path);
+    EXPECT_TRUE(loaded.weight_format == WeightFormat::Int4Grouped);
+    LlamaModel a(cfg, q4);
+    LlamaModel b(loaded.config, loaded.q4weights);
+    Tensor la = a.forward_token(2, 0);
+    Tensor lb = b.forward_token(2, 0);
+    EXPECT_TRUE(max_abs_diff(la, lb) < 1e-6f);
+    std::filesystem::remove(path);
+}
