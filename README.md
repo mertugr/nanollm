@@ -39,12 +39,18 @@ Format: `.nanollm` **v3** with `weight_format=Int8PerColumn`. Re-export/quantize
 
 ## Gemma 2 / Mixtral (format v7)
 
-Supported HF architectures (export + f32 runtime; int8/int4 not yet for these extras):
+Supported HF architectures (export + **f32 / int8 / int4** runtime):
 
-| Arch | Key differences from Llama |
-|------|----------------------------|
-| **Gemma2ForCausalLM** | Gemma RMSNorm `x*(1+w)`; **4 norms/layer** (pre/post attn + pre/post FFN); GeGLU (`gelu_pytorch_tanh`); attn + final **logit softcap**; `query_pre_attn_scalar` scale; optional **sliding window** (even layers); emb scale `sqrt(dim)` |
-| **MixtralForCausalLM** | Llama-like attn + **sparse MoE** FFN (`num_local_experts` / `num_experts_per_tok`, top-k softmax router, SwiGLU experts) |
+| Arch | Key differences from Llama | Quant notes |
+|------|----------------------------|-------------|
+| **Gemma2ForCausalLM** | Gemma RMSNorm `x*(1+w)`; **4 norms/layer**; GeGLU; attn + final softcap; `query_pre_attn_scalar`; sliding window; emb `sqrt(dim)` | Linears int8/int4; **norms stay f32** |
+| **MixtralForCausalLM** | Llama-like attn + **sparse MoE** (top-k router, SwiGLU experts) | Expert linears int8/int4; **router stays f32** |
+
+```bash
+# after HF export to f32 .nanollm
+./build/nanollm quantize --model-in model.nanollm --model-out model.int8.nanollm --bits 8
+./build/nanollm quantize --model-in model.nanollm --model-out model.int4.nanollm --bits 4 --group-size 32
+```
 
 ```bash
 # tiny CI models (needs tools/requirements-export.txt)
