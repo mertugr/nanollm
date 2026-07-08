@@ -33,6 +33,8 @@ jobs:
           ./build/nanollm generate --model /tmp/t4.nanollm --tokenizer /tmp/t.nllmtok --prompt "hello you" --max-tokens 8 --temperature 0
       - name: Python export writer unit
         run: python3 tools/test_export_writer.py
+      - name: Parity matrix (synthetic + export; HF skipped without torch)
+        run: python3 tools/parity_matrix.py --bin ./build/nanollm --skip-hf
       - name: llama2c encode parity script (skip if no models)
         run: |
           if [[ -f models/tiny/stories15M.nllmtok ]]; then
@@ -40,3 +42,12 @@ jobs:
           else
             echo "skip: no stories15M artifacts in CI"
           fi
+      - name: Multi-turn KV + speculative smoke
+        run: |
+          ./build/nanollm write-synthetic --model-out /tmp/kv.nanollm --tokenizer-out /tmp/kv.nllmtok --dim 32 --layers 2 --context 256
+          ./build/nanollm write-synthetic --model-out /tmp/draft.nanollm --tokenizer-out /tmp/d.nllmtok --dim 32 --layers 1 --context 256
+          # raw family avoids exploding byte-fallback on chatml specials in synthetic vocab
+          printf 'hi\nnext\n\n' | ./build/nanollm chat --interactive --model /tmp/kv.nanollm --tokenizer /tmp/kv.nllmtok \
+            --chat-family raw --max-tokens 4 --temperature 0 --no-bos
+          ./build/nanollm generate --model /tmp/kv.nanollm --draft-model /tmp/draft.nanollm --tokenizer /tmp/kv.nllmtok \
+            --prompt "hello you" --max-tokens 8 --temperature 0 --spec-gamma 3

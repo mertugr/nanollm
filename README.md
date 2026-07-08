@@ -142,6 +142,24 @@ Use a smaller **draft** model (same tokenizer / vocab) to propose tokens; the ta
 
 Greedy (`--temperature 0`) with an identical draft accepts all proposals (matches baseline). A weaker draft still yields correct target samples with partial acceptance.
 
+## Multi-turn KV chat
+
+Interactive chat **reuses the KV cache** across turns by encoding only the new user span (append-only):
+
+```bash
+./build/nanollm chat --interactive --model m.nanollm --tokenizer t.nllmtok \
+  --chat-family chatml --system "You are helpful." --no-bos --max-tokens 64
+# --reencode-history  → old full re-prefill path
+# --no-history        → independent single turns
+```
+
+## Parity matrix
+
+```bash
+python3 tools/parity_matrix.py --bin ./build/nanollm           # + HF tinies if torch present
+python3 tools/parity_matrix.py --bin ./build/nanollm --skip-hf # CI-friendly
+```
+
 ## Build
 
 ```bash

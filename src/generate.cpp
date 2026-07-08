@@ -64,6 +64,51 @@ std::function<void(index_t)> wrap_stream(
 
 }  // namespace
 
+index_t token_lcp_len(const std::vector<index_t>& a, const std::vector<index_t>& b) {
+    const std::size_t n = std::min(a.size(), b.size());
+    std::size_t i = 0;
+    for (; i < n; ++i) {
+        if (a[i] != b[i]) {
+            break;
+        }
+    }
+    return static_cast<index_t>(i);
+}
+
+Tensor prefill_prompt_tokens(LlamaModel& model, const std::vector<index_t>& prompt_tokens,
+                             bool reset_cache) {
+    if (prompt_tokens.empty()) {
+        throw ValueError("prompt_tokens must be non-empty");
+    }
+    const index_t context_len = model.config().context_len;
+    const index_t n = static_cast<index_t>(prompt_tokens.size());
+
+    if (reset_cache) {
+        // Full prefill: prompt_tokens are positions [0, n).
+        if (n > context_len) {
+            throw ValueError("prompt exceeds context_len");
+        }
+        model.reset_cache();
+        Tensor last_logits;
+        for (index_t pos = 0; pos < n; ++pos) {
+            last_logits = model.forward_token(prompt_tokens[static_cast<std::size_t>(pos)], pos);
+        }
+        return last_logits;
+    }
+
+    // Append-only: prompt_tokens are *new* tokens starting at current seq_len.
+    const index_t pos0 = model.cache().seq_len();
+    if (pos0 + n > context_len) {
+        throw ValueError("append prefill exceeds context_len");
+    }
+    Tensor last_logits;
+    for (index_t i = 0; i < n; ++i) {
+        last_logits =
+            model.forward_token(prompt_tokens[static_cast<std::size_t>(i)], pos0 + i);
+    }
+    return last_logits;
+}
+
 GenerateResult generate_tokens(LlamaModel& model,
                                const std::vector<index_t>& prompt_tokens,
                                index_t eos_token_id,
@@ -76,20 +121,22 @@ GenerateResult generate_tokens(LlamaModel& model,
         throw ValueError("max_new_tokens must be >= 0");
     }
     const index_t context_len = model.config().context_len;
-    if (static_cast<index_t>(prompt_tokens.size()) > context_len) {
-        throw ValueError("prompt exceeds context_len");
+    const index_t prefix_before = config.reset_cache ? 0 : model.cache().seq_len();
+    if (config.reset_cache) {
+        if (static_cast<index_t>(prompt_tokens.size()) > context_len) {
+            throw ValueError("prompt exceeds context_len");
+        }
+    } else if (prefix_before + static_cast<index_t>(prompt_tokens.size()) > context_len) {
+        throw ValueError("append prompt exceeds context_len");
     }
 
-    model.reset_cache();
     Sampler sampler(config.sampler);
     GenerateResult result;
     result.token_ids = prompt_tokens;
     result.prompt_tokens = static_cast<index_t>(prompt_tokens.size());
+    result.cache_prefix_tokens = prefix_before;
 
-    Tensor last_logits;
-    for (index_t pos = 0; pos < result.prompt_tokens; ++pos) {
-        last_logits = model.forward_token(prompt_tokens[static_cast<std::size_t>(pos)], pos);
-    }
+    Tensor last_logits = prefill_prompt_tokens(model, prompt_tokens, config.reset_cache);
 
     for (index_t step = 0; step < config.max_new_tokens; ++step) {
         if (model.cache().seq_len() >= context_len) {

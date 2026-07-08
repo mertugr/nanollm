@@ -96,6 +96,15 @@ Batch fix landed on main (review batch, 2026-07-07). GitHub issues closed with t
 | **R-4** | Tokenizer UTF-8 sign-conversion warnings | fixed | Explicit `unsigned`/`char32_t` casts in `utf8_next` |
 | **R-5** | LongRoPE config validation | fixed earlier | `validate_model_config` + unit test |
 
+## P0 correctness (2026-07-08)
+
+| ID | Issue | Status | Note |
+|----|-------|--------|------|
+| **P0-1** | Real-model parity matrix | fixed | `tools/parity_matrix.py` + CI synthetic rows |
+| **P0-2** | Sliding window long context | fixed | tests past window; mixed layers smoke |
+| **P0-3** | Tokenizer edge cases | fixed | empty/BOS/EOS, invalid UTF-8, specials OOR |
+| **P0-4** | True multi-turn KV | fixed | `reset_cache=false` append prefill; interactive default KV path |
+
 ---
 
 ## Revision history
