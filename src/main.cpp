@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -34,6 +35,9 @@ void print_usage(const char* argv0) {
         << "  --stop-ids 1,2,3         extra/override stop token ids\n"
         << "  --allow-approx-chat      allow C++ chatml/llama3 formatters when HF jinja exists\n"
         << "  --no-history             interactive: do not accumulate multi-turn history\n"
+        << "\nSpeculative decoding:\n"
+        << "  --draft-model <file>     smaller draft model (same vocab as --model)\n"
+        << "  --spec-gamma <N>         draft tokens per step (default 4)\n"
         << "\nExport (Python):\n"
         << "  python3 tools/export_checkpoint.py --hf <model_id> --model-out m.nanollm --tokenizer-out t.nllmtok\n"
         << "  python3 tools/hf_parity.py --hf <model_id> --model m.nanollm --tokenizer t.nllmtok --bin ./build/nanollm\n"
@@ -123,6 +127,9 @@ void apply_sampler_cli(int argc, char** argv, nanollm::GenerateConfig& cfg) {
     cfg.sampler.top_k = static_cast<nanollm::index_t>(get_ll(argc, argv, "--top-k", 0));
     cfg.sampler.top_p = get_f(argc, argv, "--top-p", 0.95f);
     cfg.sampler.seed = static_cast<std::uint64_t>(get_ll(argc, argv, "--seed", 42));
+    if (!get_arg(argc, argv, "--draft-model", "").empty()) {
+        cfg.speculative_gamma = static_cast<nanollm::index_t>(get_ll(argc, argv, "--spec-gamma", 4));
+    }
 }
 
 int cmd_encode(int argc, char** argv) {
@@ -175,6 +182,8 @@ struct GenerateSession {
     nanollm::ModelMeta meta;
     nanollm::RuntimeOptions runtime;
     nanollm::GenerateConfig cfg;
+    // Optional draft model for speculative decoding (heap so optional).
+    std::unique_ptr<nanollm::LlamaModel> draft;
 
     GenerateSession(nanollm::LlamaModel m, nanollm::Tokenizer t)
         : model(std::move(m)), tokenizer(std::move(t)) {}
@@ -193,19 +202,36 @@ GenerateSession load_generate_session(int argc, char** argv) {
     session.runtime = resolve_from_cli(argc, argv, session.meta, session.tokenizer);
     apply_sampler_cli(argc, argv, session.cfg);
     nanollm::apply_runtime_to_generate(session.runtime, session.cfg);
+
+    const std::string draft_path = get_arg(argc, argv, "--draft-model", "");
+    if (!draft_path.empty()) {
+        auto dfile = nanollm::load_model(draft_path);
+        session.draft = std::make_unique<nanollm::LlamaModel>(make_model_from_file(std::move(dfile)));
+        if (session.draft->config().vocab_size != session.model.config().vocab_size) {
+            throw std::runtime_error("draft model vocab_size must match target model");
+        }
+        if (session.cfg.speculative_gamma <= 0) {
+            session.cfg.speculative_gamma = 4;
+        }
+    }
     return session;
 }
 
 nanollm::GenerateResult run_generate_on_session(GenerateSession& session, const std::string& prompt,
                                                 bool print_stats) {
     const auto t0 = std::chrono::steady_clock::now();
-    const auto result = nanollm::generate_text(
-        session.model, session.tokenizer, prompt, session.cfg,
-        [](nanollm::index_t, const std::string& piece) {
-            if (!piece.empty()) {
-                std::cout << piece << std::flush;
-            }
-        });
+    const auto on_piece = [](nanollm::index_t, const std::string& piece) {
+        if (!piece.empty()) {
+            std::cout << piece << std::flush;
+        }
+    };
+    nanollm::GenerateResult result;
+    if (session.draft) {
+        result = nanollm::generate_text_speculative(session.model, *session.draft, session.tokenizer,
+                                                    prompt, session.cfg, on_piece);
+    } else {
+        result = nanollm::generate_text(session.model, session.tokenizer, prompt, session.cfg, on_piece);
+    }
     const auto t1 = std::chrono::steady_clock::now();
     const double secs = std::chrono::duration<double>(t1 - t0).count();
     std::cout << "\n";
@@ -214,6 +240,13 @@ nanollm::GenerateResult run_generate_on_session(GenerateSession& session, const 
                   << " generated_tokens=" << result.generated_tokens << " secs=" << secs;
         if (result.generated_tokens > 0 && secs > 0.0) {
             std::cerr << " tok/s=" << (static_cast<double>(result.generated_tokens) / secs);
+        }
+        if (result.draft_proposed > 0) {
+            const double acc = static_cast<double>(result.draft_accepted) /
+                               static_cast<double>(result.draft_proposed);
+            std::cerr << " draft_proposed=" << result.draft_proposed
+                      << " draft_accepted=" << result.draft_accepted
+                      << " accept_rate=" << acc;
         }
         std::cerr << " chat_family=" << session.runtime.chat_family
                   << " space_marker=" << session.tokenizer.space_marker()

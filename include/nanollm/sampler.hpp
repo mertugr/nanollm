@@ -25,12 +25,20 @@ public:
     // logits: rank-1 [vocab]. Returns sampled token id.
     index_t sample(const Tensor& logits);
 
+    // Softmax probabilities over vocab after temperature / top-k / top-p (same policy as sample).
+    // Out length == vocab; values sum to 1.
+    std::vector<f32> probs(const Tensor& logits) const;
+
+    // Sample from an explicit categorical distribution (must sum ~1, non-negative).
+    index_t sample_from_probs(const std::vector<f32>& probs);
+
     // Greedy argmax, ties broken by lowest index.
     static index_t argmax(const Tensor& logits);
 
 private:
     std::uint64_t next_u64();
     f32 next_f32();
+    std::vector<f32> probs_impl(const Tensor& logits) const;
 
     SamplerConfig config_;
     std::uint64_t state_ = 0;

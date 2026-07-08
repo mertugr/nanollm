@@ -55,16 +55,20 @@ index_t Sampler::argmax(const Tensor& logits) {
     return best;
 }
 
-index_t Sampler::sample(const Tensor& logits) {
+std::vector<f32> Sampler::probs_impl(const Tensor& logits) const {
     if (logits.ndim() != 1 || logits.numel() <= 0) {
-        throw ShapeError("sample expects non-empty rank-1 logits");
+        throw ShapeError("probs expects non-empty rank-1 logits");
     }
+    const index_t n = logits.numel();
+    std::vector<f32> out(static_cast<std::size_t>(n), 0.0f);
+
     if (config_.temperature == 0.0f) {
-        return argmax(logits);
+        const index_t best = argmax(logits);
+        out[static_cast<std::size_t>(best)] = 1.0f;
+        return out;
     }
 
     auto values = logits.to_vector();
-    const index_t n = static_cast<index_t>(values.size());
     const f32 inv_temp = 1.0f / config_.temperature;
     for (f32& v : values) {
         v *= inv_temp;
@@ -86,21 +90,21 @@ index_t Sampler::sample(const Tensor& logits) {
     }
 
     f32 max_v = values[static_cast<std::size_t>(indices[0])];
-    std::vector<f32> probs(indices.size());
+    std::vector<f32> p_sel(indices.size());
     f32 sum = 0.0f;
     for (std::size_t i = 0; i < indices.size(); ++i) {
-        probs[i] = std::exp(values[static_cast<std::size_t>(indices[i])] - max_v);
-        sum += probs[i];
+        p_sel[i] = std::exp(values[static_cast<std::size_t>(indices[i])] - max_v);
+        sum += p_sel[i];
     }
-    for (f32& p : probs) {
+    for (f32& p : p_sel) {
         p /= sum;
     }
 
     if (config_.top_p < 1.0f) {
         f32 cum = 0.0f;
         std::size_t keep = 0;
-        for (; keep < probs.size(); ++keep) {
-            cum += probs[keep];
+        for (; keep < p_sel.size(); ++keep) {
+            cum += p_sel[keep];
             if (cum >= config_.top_p) {
                 ++keep;
                 break;
@@ -108,25 +112,54 @@ index_t Sampler::sample(const Tensor& logits) {
         }
         keep = std::max<std::size_t>(keep, 1);
         indices.resize(keep);
-        probs.resize(keep);
-        sum = std::accumulate(probs.begin(), probs.end(), 0.0f);
-        for (f32& p : probs) {
+        p_sel.resize(keep);
+        sum = std::accumulate(p_sel.begin(), p_sel.end(), 0.0f);
+        for (f32& p : p_sel) {
             p /= sum;
         }
     }
 
-    f32 r = next_f32();
-    if (r >= 1.0f) {
-        r = std::nextafter(1.0f, 0.0f);
+    for (std::size_t i = 0; i < indices.size(); ++i) {
+        out[static_cast<std::size_t>(indices[i])] = p_sel[i];
+    }
+    return out;
+}
+
+std::vector<f32> Sampler::probs(const Tensor& logits) const { return probs_impl(logits); }
+
+index_t Sampler::sample_from_probs(const std::vector<f32>& p) {
+    if (p.empty()) {
+        throw ValueError("sample_from_probs: empty distribution");
+    }
+    f32 sum = 0.0f;
+    for (f32 v : p) {
+        if (v < 0.0f) {
+            throw ValueError("sample_from_probs: negative probability");
+        }
+        sum += v;
+    }
+    if (!(sum > 0.0f)) {
+        throw ValueError("sample_from_probs: zero mass");
+    }
+    f32 r = next_f32() * sum;
+    if (r >= sum) {
+        r = std::nextafter(sum, 0.0f);
     }
     f32 cum = 0.0f;
-    for (std::size_t i = 0; i < probs.size(); ++i) {
-        cum += probs[i];
+    for (std::size_t i = 0; i < p.size(); ++i) {
+        cum += p[i];
         if (r < cum) {
-            return indices[i];
+            return static_cast<index_t>(i);
         }
     }
-    return indices.back();
+    return static_cast<index_t>(p.size() - 1);
+}
+
+index_t Sampler::sample(const Tensor& logits) {
+    if (config_.temperature == 0.0f) {
+        return argmax(logits);
+    }
+    return sample_from_probs(probs_impl(logits));
 }
 
 }  // namespace nanollm
