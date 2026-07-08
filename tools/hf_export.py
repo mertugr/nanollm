@@ -467,10 +467,9 @@ def export_hf(
 ) -> dict:
     torch, AutoConfig, AutoModelForCausalLM, AutoTokenizer = _require_hf()
 
-    # Phi-3 ships custom modeling files on the Hub.
-    if not trust_remote_code and ("phi-3" in model_id.lower() or "phi3" in model_id.lower()):
-        trust_remote_code = True
-        print("note: enabling trust_remote_code for Phi-3-style model id", file=sys.stderr)
+    # Prefer in-tree transformers Phi-3 (rope_type). Hub trust_remote_code snapshots
+    # still expect legacy rope_scaling["type"] and break on modern config.json.
+    # Pass --trust-remote-code only if you need an older custom modeling file.
 
     cfg = AutoConfig.from_pretrained(
         model_id, revision=revision, trust_remote_code=trust_remote_code

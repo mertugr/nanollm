@@ -157,6 +157,7 @@ Interactive chat **reuses the KV cache** across turns by encoding only the new u
 
 ```bash
 python3 tools/parity_matrix.py --bin ./build/nanollm           # + HF tinies if torch present
+python3 tools/parity_matrix.py --bin ./build/nanollm --real    # Qwen2-0.5B / SmolLM2-360M / Phi-3-mini
 python3 tools/parity_matrix.py --bin ./build/nanollm --skip-hf # CI-friendly
 ```
 
