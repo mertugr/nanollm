@@ -337,9 +337,6 @@ void save_model(const std::string& path, const ModelConfig& config, const ModelW
 
 void save_model_int8(const std::string& path, const ModelConfig& config, const QuantModelWeights& qweights) {
     validate_model_config(config);
-    if (config.num_experts > 0 || config.has_post_norms) {
-        throw ValueError("save_model_int8 does not support MoE or Gemma2 post-norms yet");
-    }
     qweights.validate(config);
     // int8 path stores an explicit lm_head always (even if source was tied).
     if (config.tie_embeddings) {
@@ -371,10 +368,26 @@ void save_model_int8(const std::string& path, const ModelConfig& config, const Q
             write_tensor(out, layer.bv);
         }
         write_quant_matrix(out, layer.wo);
+        if (config.has_post_norms) {
+            write_tensor(out, layer.post_attn_norm);
+        }
         write_tensor(out, layer.ffn_norm);
-        write_quant_matrix(out, layer.w_gate);
-        write_quant_matrix(out, layer.w_up);
-        write_quant_matrix(out, layer.w_down);
+        if (config.num_experts > 0) {
+            write_tensor(out, layer.moe_router);
+            for (index_t e = 0; e < config.num_experts; ++e) {
+                const auto ei = static_cast<std::size_t>(e);
+                write_quant_matrix(out, layer.expert_w_gate[ei]);
+                write_quant_matrix(out, layer.expert_w_up[ei]);
+                write_quant_matrix(out, layer.expert_w_down[ei]);
+            }
+        } else {
+            write_quant_matrix(out, layer.w_gate);
+            write_quant_matrix(out, layer.w_up);
+            write_quant_matrix(out, layer.w_down);
+        }
+        if (config.has_post_norms) {
+            write_tensor(out, layer.post_ffn_norm);
+        }
     }
     write_tensor(out, qweights.final_norm);
     write_pod<std::uint8_t>(out, 0);  // not tied in payload
@@ -384,9 +397,6 @@ void save_model_int8(const std::string& path, const ModelConfig& config, const Q
 
 void save_model_int4(const std::string& path, const ModelConfig& config, const Quant4ModelWeights& q4weights) {
     validate_model_config(config);
-    if (config.num_experts > 0 || config.has_post_norms) {
-        throw ValueError("save_model_int4 does not support MoE or Gemma2 post-norms yet");
-    }
     q4weights.validate(config);
     if (config.tie_embeddings) {
         throw ValueError("save_model_int4 requires config.tie_embeddings=false (materialize lm_head first)");
@@ -412,10 +422,26 @@ void save_model_int4(const std::string& path, const ModelConfig& config, const Q
             write_tensor(out, layer.bv);
         }
         write_quant_matrix4(out, layer.wo);
+        if (config.has_post_norms) {
+            write_tensor(out, layer.post_attn_norm);
+        }
         write_tensor(out, layer.ffn_norm);
-        write_quant_matrix4(out, layer.w_gate);
-        write_quant_matrix4(out, layer.w_up);
-        write_quant_matrix4(out, layer.w_down);
+        if (config.num_experts > 0) {
+            write_tensor(out, layer.moe_router);
+            for (index_t e = 0; e < config.num_experts; ++e) {
+                const auto ei = static_cast<std::size_t>(e);
+                write_quant_matrix4(out, layer.expert_w_gate[ei]);
+                write_quant_matrix4(out, layer.expert_w_up[ei]);
+                write_quant_matrix4(out, layer.expert_w_down[ei]);
+            }
+        } else {
+            write_quant_matrix4(out, layer.w_gate);
+            write_quant_matrix4(out, layer.w_up);
+            write_quant_matrix4(out, layer.w_down);
+        }
+        if (config.has_post_norms) {
+            write_tensor(out, layer.post_ffn_norm);
+        }
     }
     write_tensor(out, q4weights.final_norm);
     write_pod<std::uint8_t>(out, 0);
@@ -443,13 +469,6 @@ ModelFile load_model(const std::string& path) {
     file.config = hdr.config;
     file.weight_format = hdr.weight_format;
 
-    if (file.weight_format == WeightFormat::Int8PerColumn ||
-        file.weight_format == WeightFormat::Int4Grouped) {
-        if (file.config.num_experts > 0 || file.config.has_post_norms) {
-            throw IoError("quantized format does not support MoE or Gemma2 post-norms yet");
-        }
-    }
-
     if (file.weight_format == WeightFormat::Int8PerColumn) {
         // v6+: emb quant flag precedes embeddings payload.
         if (version >= 6) {
@@ -475,10 +494,29 @@ ModelFile load_model(const std::string& path) {
                 layer.bv = read_tensor(in);
             }
             layer.wo = read_quant_matrix(in);
+            if (file.config.has_post_norms) {
+                layer.post_attn_norm = read_tensor(in);
+            }
             layer.ffn_norm = read_tensor(in);
-            layer.w_gate = read_quant_matrix(in);
-            layer.w_up = read_quant_matrix(in);
-            layer.w_down = read_quant_matrix(in);
+            if (file.config.num_experts > 0) {
+                layer.moe_router = read_tensor(in);
+                layer.expert_w_gate.resize(static_cast<std::size_t>(file.config.num_experts));
+                layer.expert_w_up.resize(static_cast<std::size_t>(file.config.num_experts));
+                layer.expert_w_down.resize(static_cast<std::size_t>(file.config.num_experts));
+                for (index_t e = 0; e < file.config.num_experts; ++e) {
+                    const auto ei = static_cast<std::size_t>(e);
+                    layer.expert_w_gate[ei] = read_quant_matrix(in);
+                    layer.expert_w_up[ei] = read_quant_matrix(in);
+                    layer.expert_w_down[ei] = read_quant_matrix(in);
+                }
+            } else {
+                layer.w_gate = read_quant_matrix(in);
+                layer.w_up = read_quant_matrix(in);
+                layer.w_down = read_quant_matrix(in);
+            }
+            if (file.config.has_post_norms) {
+                layer.post_ffn_norm = read_tensor(in);
+            }
         }
         file.qweights.final_norm = read_tensor(in);
         const auto tied = read_pod<std::uint8_t>(in) != 0;
@@ -505,10 +543,29 @@ ModelFile load_model(const std::string& path) {
                 layer.bv = read_tensor(in);
             }
             layer.wo = read_quant_matrix4(in);
+            if (file.config.has_post_norms) {
+                layer.post_attn_norm = read_tensor(in);
+            }
             layer.ffn_norm = read_tensor(in);
-            layer.w_gate = read_quant_matrix4(in);
-            layer.w_up = read_quant_matrix4(in);
-            layer.w_down = read_quant_matrix4(in);
+            if (file.config.num_experts > 0) {
+                layer.moe_router = read_tensor(in);
+                layer.expert_w_gate.resize(static_cast<std::size_t>(file.config.num_experts));
+                layer.expert_w_up.resize(static_cast<std::size_t>(file.config.num_experts));
+                layer.expert_w_down.resize(static_cast<std::size_t>(file.config.num_experts));
+                for (index_t e = 0; e < file.config.num_experts; ++e) {
+                    const auto ei = static_cast<std::size_t>(e);
+                    layer.expert_w_gate[ei] = read_quant_matrix4(in);
+                    layer.expert_w_up[ei] = read_quant_matrix4(in);
+                    layer.expert_w_down[ei] = read_quant_matrix4(in);
+                }
+            } else {
+                layer.w_gate = read_quant_matrix4(in);
+                layer.w_up = read_quant_matrix4(in);
+                layer.w_down = read_quant_matrix4(in);
+            }
+            if (file.config.has_post_norms) {
+                layer.post_ffn_norm = read_tensor(in);
+            }
         }
         file.q4weights.final_norm = read_tensor(in);
         const auto tied = read_pod<std::uint8_t>(in) != 0;

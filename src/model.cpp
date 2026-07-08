@@ -330,7 +330,9 @@ void attention_decode(const Tensor& x,
     const index_t n_heads = config.n_heads;
     const index_t n_kv_heads = config.n_kv_heads;
     const index_t groups = config.kv_head_groups();
-    const f32 scale = 1.0f / std::sqrt(static_cast<f32>(head_dim));
+    const f32 scale = config.attention_scale();
+    const bool use_sliding = config.layer_uses_sliding(layer);
+    const index_t window = config.sliding_window;
 
     if (pos < 0 || pos >= config.context_len) {
         throw IndexError("attention position out of range");
@@ -343,7 +345,7 @@ void attention_decode(const Tensor& x,
     }
 
     const Tensor x_in = contiguous_vec(x, dim);
-    rmsnorm(x_in, weights.attn_norm, scratch.x_norm, config.norm_eps);
+    rmsnorm(x_in, weights.attn_norm, scratch.x_norm, config.norm_eps, config.rms_norm_style);
     linear(scratch.x_norm, weights.wq, scratch.q);
     linear(scratch.x_norm, weights.wk, scratch.k);
     linear(scratch.x_norm, weights.wv, scratch.v);
@@ -366,6 +368,8 @@ void attention_decode(const Tensor& x,
     const f32* k_base = k_all.data();
     const f32* v_base = v_all.data();
     const index_t kv_stride = n_kv_heads * head_dim;
+    const index_t t_start =
+        (use_sliding && window > 0) ? std::max<index_t>(0, pos - window + 1) : 0;
 
     Tensor score_view = scratch.scores.slice(0, 0, tlen);
     f32* scores = score_view.data();
@@ -373,14 +377,20 @@ void attention_decode(const Tensor& x,
         const index_t kv_h = h / groups;
         const f32* q_h = scratch.q.data() + h * head_dim;
         for (index_t t = 0; t < tlen; ++t) {
+            if (t < t_start) {
+                scores[t] = -1e9f;
+                continue;
+            }
             const f32* k_t = k_base + t * kv_stride + kv_h * head_dim;
             scores[t] = dot_stride(q_h, k_t, head_dim) * scale;
         }
+        softcap_inplace(score_view, config.attn_logit_softcap);
+        for (index_t t = 0; t < t_start; ++t) scores[t] = -1e9f;
         softmax_inplace(score_view);
 
         f32* out_h = scratch.attn_heads.data() + h * head_dim;
         std::memset(out_h, 0, static_cast<std::size_t>(head_dim) * sizeof(f32));
-        for (index_t t = 0; t < tlen; ++t) {
+        for (index_t t = t_start; t < tlen; ++t) {
             const f32 p = scores[t];
             const f32* v_t = v_base + t * kv_stride + kv_h * head_dim;
             index_t d = 0;
@@ -397,7 +407,13 @@ void attention_decode(const Tensor& x,
     }
 
     linear(scratch.attn_heads, weights.wo, scratch.attn_vec);
-    add(x_in, scratch.attn_vec, out);
+    if (config.has_post_norms) {
+        rmsnorm(scratch.attn_vec, weights.post_attn_norm, scratch.attn_out, config.norm_eps,
+                config.rms_norm_style);
+        add(x_in, scratch.attn_out, out);
+    } else {
+        add(x_in, scratch.attn_vec, out);
+    }
 }
 
 void swiglu_ffn(const Tensor& x,
@@ -411,13 +427,80 @@ void swiglu_ffn(const Tensor& x,
     }
 
     const Tensor x_in = contiguous_vec(x, dim);
-    rmsnorm(x_in, weights.ffn_norm, scratch.x_norm, config.norm_eps);
-    linear(scratch.x_norm, weights.w_gate, scratch.gate);
-    linear(scratch.x_norm, weights.w_up, scratch.up);
-    silu(scratch.gate, scratch.hidden);
-    mul(scratch.hidden, scratch.up, scratch.hidden);
-    linear(scratch.hidden, weights.w_down, scratch.ffn_out);
-    add(x_in, scratch.ffn_out, out);
+    rmsnorm(x_in, weights.ffn_norm, scratch.x_norm, config.norm_eps, config.rms_norm_style);
+
+    if (config.num_experts > 0) {
+        const index_t E = config.num_experts;
+        const index_t top_k = config.num_experts_per_tok;
+        if (E > 256) throw ValueError("num_experts > 256 not supported in decode path");
+        f32 router_logits[256];
+        f32 router_probs[256];
+        const f32* xn = scratch.x_norm.data();
+        const f32* rw = weights.moe_router.data();
+        for (index_t e = 0; e < E; ++e) {
+            f32 s = 0.0f;
+            for (index_t d = 0; d < dim; ++d) s += xn[d] * rw[d * E + e];
+            router_logits[e] = s;
+        }
+        f32 maxv = router_logits[0];
+        for (index_t e = 1; e < E; ++e) maxv = std::max(maxv, router_logits[e]);
+        f32 sum = 0.0f;
+        for (index_t e = 0; e < E; ++e) {
+            router_probs[e] = std::exp(router_logits[e] - maxv);
+            sum += router_probs[e];
+        }
+        const f32 inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+        for (index_t e = 0; e < E; ++e) router_probs[e] *= inv;
+        index_t idx[256];
+        f32 wts[256];
+        for (index_t e = 0; e < E; ++e) idx[e] = e;
+        for (index_t k = 0; k < top_k; ++k) {
+            index_t best = k;
+            for (index_t e = k + 1; e < E; ++e) {
+                if (router_probs[idx[e]] > router_probs[idx[best]]) best = e;
+            }
+            std::swap(idx[k], idx[best]);
+        }
+        f32 wsum = 0.0f;
+        for (index_t k = 0; k < top_k; ++k) {
+            wts[k] = router_probs[idx[k]];
+            wsum += wts[k];
+        }
+        const f32 winv = wsum > 0.0f ? 1.0f / wsum : 0.0f;
+        for (index_t k = 0; k < top_k; ++k) wts[k] *= winv;
+
+        std::memset(scratch.ffn_out.data(), 0, static_cast<std::size_t>(dim) * sizeof(f32));
+        for (index_t k = 0; k < top_k; ++k) {
+            const auto ei = static_cast<std::size_t>(idx[k]);
+            linear(scratch.x_norm, weights.expert_w_gate[ei], scratch.gate);
+            linear(scratch.x_norm, weights.expert_w_up[ei], scratch.up);
+            silu(scratch.gate, scratch.hidden);
+            mul(scratch.hidden, scratch.up, scratch.hidden);
+            linear(scratch.hidden, weights.expert_w_down[ei], scratch.attn_vec);
+            const f32 wk = wts[k];
+            f32* acc = scratch.ffn_out.data();
+            const f32* src = scratch.attn_vec.data();
+            for (index_t d = 0; d < dim; ++d) acc[d] += wk * src[d];
+        }
+    } else {
+        linear(scratch.x_norm, weights.w_gate, scratch.gate);
+        linear(scratch.x_norm, weights.w_up, scratch.up);
+        if (config.hidden_act == HiddenAct::GeluTanh) {
+            gelu_tanh(scratch.gate, scratch.hidden);
+        } else {
+            silu(scratch.gate, scratch.hidden);
+        }
+        mul(scratch.hidden, scratch.up, scratch.hidden);
+        linear(scratch.hidden, weights.w_down, scratch.ffn_out);
+    }
+
+    if (config.has_post_norms) {
+        rmsnorm(scratch.ffn_out, weights.post_ffn_norm, scratch.attn_vec, config.norm_eps,
+                config.rms_norm_style);
+        add(x_in, scratch.attn_vec, out);
+    } else {
+        add(x_in, scratch.ffn_out, out);
+    }
 }
 
 void transformer_block_forward(const Tensor& x,
@@ -451,7 +534,9 @@ void attention_decode(const Tensor& x,
     const index_t n_heads = config.n_heads;
     const index_t n_kv_heads = config.n_kv_heads;
     const index_t groups = config.kv_head_groups();
-    const f32 scale = 1.0f / std::sqrt(static_cast<f32>(head_dim));
+    const f32 scale = config.attention_scale();
+    const bool use_sliding = config.layer_uses_sliding(layer);
+    const index_t window = config.sliding_window;
 
     if (pos < 0 || pos >= config.context_len) {
         throw IndexError("attention position out of range");
@@ -464,7 +549,7 @@ void attention_decode(const Tensor& x,
     }
 
     const Tensor x_in = contiguous_vec(x, dim);
-    rmsnorm(x_in, weights.attn_norm, scratch.x_norm, config.norm_eps);
+    rmsnorm(x_in, weights.attn_norm, scratch.x_norm, config.norm_eps, config.rms_norm_style);
     linear(scratch.x_norm, weights.wq, scratch.q);
     linear(scratch.x_norm, weights.wk, scratch.k);
     linear(scratch.x_norm, weights.wv, scratch.v);
@@ -487,6 +572,8 @@ void attention_decode(const Tensor& x,
     const f32* k_base = k_all.data();
     const f32* v_base = v_all.data();
     const index_t kv_stride = n_kv_heads * head_dim;
+    const index_t t_start =
+        (use_sliding && window > 0) ? std::max<index_t>(0, pos - window + 1) : 0;
 
     Tensor score_view = scratch.scores.slice(0, 0, tlen);
     f32* scores = score_view.data();
@@ -494,14 +581,20 @@ void attention_decode(const Tensor& x,
         const index_t kv_h = h / groups;
         const f32* q_h = scratch.q.data() + h * head_dim;
         for (index_t t = 0; t < tlen; ++t) {
+            if (t < t_start) {
+                scores[t] = -1e9f;
+                continue;
+            }
             const f32* k_t = k_base + t * kv_stride + kv_h * head_dim;
             scores[t] = dot_stride(q_h, k_t, head_dim) * scale;
         }
+        softcap_inplace(score_view, config.attn_logit_softcap);
+        for (index_t t = 0; t < t_start; ++t) scores[t] = -1e9f;
         softmax_inplace(score_view);
 
         f32* out_h = scratch.attn_heads.data() + h * head_dim;
         std::memset(out_h, 0, static_cast<std::size_t>(head_dim) * sizeof(f32));
-        for (index_t t = 0; t < tlen; ++t) {
+        for (index_t t = t_start; t < tlen; ++t) {
             const f32 p = scores[t];
             const f32* v_t = v_base + t * kv_stride + kv_h * head_dim;
             index_t d = 0;
@@ -518,7 +611,13 @@ void attention_decode(const Tensor& x,
     }
 
     linear(scratch.attn_heads, weights.wo, scratch.attn_vec);
-    add(x_in, scratch.attn_vec, out);
+    if (config.has_post_norms) {
+        rmsnorm(scratch.attn_vec, weights.post_attn_norm, scratch.attn_out, config.norm_eps,
+                config.rms_norm_style);
+        add(x_in, scratch.attn_out, out);
+    } else {
+        add(x_in, scratch.attn_vec, out);
+    }
 }
 
 void swiglu_ffn(const Tensor& x,
@@ -532,13 +631,80 @@ void swiglu_ffn(const Tensor& x,
     }
 
     const Tensor x_in = contiguous_vec(x, dim);
-    rmsnorm(x_in, weights.ffn_norm, scratch.x_norm, config.norm_eps);
-    linear(scratch.x_norm, weights.w_gate, scratch.gate);
-    linear(scratch.x_norm, weights.w_up, scratch.up);
-    silu(scratch.gate, scratch.hidden);
-    mul(scratch.hidden, scratch.up, scratch.hidden);
-    linear(scratch.hidden, weights.w_down, scratch.ffn_out);
-    add(x_in, scratch.ffn_out, out);
+    rmsnorm(x_in, weights.ffn_norm, scratch.x_norm, config.norm_eps, config.rms_norm_style);
+
+    if (config.num_experts > 0) {
+        const index_t E = config.num_experts;
+        const index_t top_k = config.num_experts_per_tok;
+        if (E > 256) throw ValueError("num_experts > 256 not supported in decode path");
+        f32 router_logits[256];
+        f32 router_probs[256];
+        const f32* xn = scratch.x_norm.data();
+        const f32* rw = weights.moe_router.data();
+        for (index_t e = 0; e < E; ++e) {
+            f32 s = 0.0f;
+            for (index_t d = 0; d < dim; ++d) s += xn[d] * rw[d * E + e];
+            router_logits[e] = s;
+        }
+        f32 maxv = router_logits[0];
+        for (index_t e = 1; e < E; ++e) maxv = std::max(maxv, router_logits[e]);
+        f32 sum = 0.0f;
+        for (index_t e = 0; e < E; ++e) {
+            router_probs[e] = std::exp(router_logits[e] - maxv);
+            sum += router_probs[e];
+        }
+        const f32 inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+        for (index_t e = 0; e < E; ++e) router_probs[e] *= inv;
+        index_t idx[256];
+        f32 wts[256];
+        for (index_t e = 0; e < E; ++e) idx[e] = e;
+        for (index_t k = 0; k < top_k; ++k) {
+            index_t best = k;
+            for (index_t e = k + 1; e < E; ++e) {
+                if (router_probs[idx[e]] > router_probs[idx[best]]) best = e;
+            }
+            std::swap(idx[k], idx[best]);
+        }
+        f32 wsum = 0.0f;
+        for (index_t k = 0; k < top_k; ++k) {
+            wts[k] = router_probs[idx[k]];
+            wsum += wts[k];
+        }
+        const f32 winv = wsum > 0.0f ? 1.0f / wsum : 0.0f;
+        for (index_t k = 0; k < top_k; ++k) wts[k] *= winv;
+
+        std::memset(scratch.ffn_out.data(), 0, static_cast<std::size_t>(dim) * sizeof(f32));
+        for (index_t k = 0; k < top_k; ++k) {
+            const auto ei = static_cast<std::size_t>(idx[k]);
+            linear(scratch.x_norm, weights.expert_w_gate[ei], scratch.gate);
+            linear(scratch.x_norm, weights.expert_w_up[ei], scratch.up);
+            silu(scratch.gate, scratch.hidden);
+            mul(scratch.hidden, scratch.up, scratch.hidden);
+            linear(scratch.hidden, weights.expert_w_down[ei], scratch.attn_vec);
+            const f32 wk = wts[k];
+            f32* acc = scratch.ffn_out.data();
+            const f32* src = scratch.attn_vec.data();
+            for (index_t d = 0; d < dim; ++d) acc[d] += wk * src[d];
+        }
+    } else {
+        linear(scratch.x_norm, weights.w_gate, scratch.gate);
+        linear(scratch.x_norm, weights.w_up, scratch.up);
+        if (config.hidden_act == HiddenAct::GeluTanh) {
+            gelu_tanh(scratch.gate, scratch.hidden);
+        } else {
+            silu(scratch.gate, scratch.hidden);
+        }
+        mul(scratch.hidden, scratch.up, scratch.hidden);
+        linear(scratch.hidden, weights.w_down, scratch.ffn_out);
+    }
+
+    if (config.has_post_norms) {
+        rmsnorm(scratch.ffn_out, weights.post_ffn_norm, scratch.attn_vec, config.norm_eps,
+                config.rms_norm_style);
+        add(x_in, scratch.attn_vec, out);
+    } else {
+        add(x_in, scratch.ffn_out, out);
+    }
 }
 
 void transformer_block_forward(const Tensor& x,

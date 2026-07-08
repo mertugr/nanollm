@@ -158,9 +158,8 @@ void ModelWeights::validate(const ModelConfig& config) const {
 void QuantLayerWeights::validate(const ModelConfig& config) const {
     validate_model_config(config);
     const index_t dim = config.dim;
-    const index_t head_dim = config.head_dim();
-    const index_t q_dim = config.n_heads * head_dim;
-    const index_t kv_dim = config.n_kv_heads * head_dim;
+    const index_t q_dim = config.q_dim();
+    const index_t kv_dim = config.kv_dim();
     require_shape(attn_norm, Shape{dim}, "attn_norm");
     require_quant_shape(wq, dim, q_dim, "wq");
     require_quant_shape(wk, dim, kv_dim, "wk");
@@ -170,9 +169,28 @@ void QuantLayerWeights::validate(const ModelConfig& config) const {
     require_optional_bias(bv, kv_dim, config.has_qkv_bias, "bv");
     require_quant_shape(wo, q_dim, dim, "wo");
     require_shape(ffn_norm, Shape{dim}, "ffn_norm");
-    require_quant_shape(w_gate, dim, config.ffn_dim, "w_gate");
-    require_quant_shape(w_up, dim, config.ffn_dim, "w_up");
-    require_quant_shape(w_down, config.ffn_dim, dim, "w_down");
+    if (config.has_post_norms) {
+        require_shape(post_attn_norm, Shape{dim}, "post_attn_norm");
+        require_shape(post_ffn_norm, Shape{dim}, "post_ffn_norm");
+    }
+    if (config.num_experts > 0) {
+        require_shape(moe_router, Shape{dim, config.num_experts}, "moe_router");
+        if (static_cast<index_t>(expert_w_gate.size()) != config.num_experts ||
+            static_cast<index_t>(expert_w_up.size()) != config.num_experts ||
+            static_cast<index_t>(expert_w_down.size()) != config.num_experts) {
+            throw ShapeError("MoE expert quant weight vectors must have length num_experts");
+        }
+        for (index_t e = 0; e < config.num_experts; ++e) {
+            const auto ei = static_cast<std::size_t>(e);
+            require_quant_shape(expert_w_gate[ei], dim, config.ffn_dim, "expert_w_gate");
+            require_quant_shape(expert_w_up[ei], dim, config.ffn_dim, "expert_w_up");
+            require_quant_shape(expert_w_down[ei], config.ffn_dim, dim, "expert_w_down");
+        }
+    } else {
+        require_quant_shape(w_gate, dim, config.ffn_dim, "w_gate");
+        require_quant_shape(w_up, dim, config.ffn_dim, "w_up");
+        require_quant_shape(w_down, config.ffn_dim, dim, "w_down");
+    }
 }
 
 void QuantModelWeights::validate(const ModelConfig& config) const {
@@ -249,14 +267,6 @@ ModelWeights make_synthetic_weights(const ModelConfig& config, std::uint32_t see
 }
 
 QuantModelWeights quantize_model_weights(const ModelWeights& weights, bool quantize_embeddings) {
-    for (const auto& L : weights.layers) {
-        if (!L.expert_w_gate.empty() || L.moe_router.numel() > 0) {
-            throw ValueError("int8 quantize does not support MoE layers yet");
-        }
-        if (L.post_attn_norm.numel() > 0 || L.post_ffn_norm.numel() > 0) {
-            throw ValueError("int8 quantize does not support Gemma2 post-norms yet; use f32");
-        }
-    }
     QuantModelWeights out;
     out.emb_quantized = quantize_embeddings;
     if (quantize_embeddings) {
@@ -273,6 +283,8 @@ QuantModelWeights quantize_model_weights(const ModelWeights& weights, bool quant
         auto& Q = out.layers[i];
         Q.attn_norm = L.attn_norm.clone();
         Q.ffn_norm = L.ffn_norm.clone();
+        if (L.post_attn_norm.numel() > 0) Q.post_attn_norm = L.post_attn_norm.clone();
+        if (L.post_ffn_norm.numel() > 0) Q.post_ffn_norm = L.post_ffn_norm.clone();
         Q.wq = quantize_matrix_per_column(L.wq);
         Q.wk = quantize_matrix_per_column(L.wk);
         Q.wv = quantize_matrix_per_column(L.wv);
@@ -280,9 +292,21 @@ QuantModelWeights quantize_model_weights(const ModelWeights& weights, bool quant
         if (L.bk.numel() > 0) Q.bk = L.bk.clone();
         if (L.bv.numel() > 0) Q.bv = L.bv.clone();
         Q.wo = quantize_matrix_per_column(L.wo);
-        Q.w_gate = quantize_matrix_per_column(L.w_gate);
-        Q.w_up = quantize_matrix_per_column(L.w_up);
-        Q.w_down = quantize_matrix_per_column(L.w_down);
+        if (L.moe_router.numel() > 0 || !L.expert_w_gate.empty()) {
+            Q.moe_router = L.moe_router.clone();
+            Q.expert_w_gate.resize(L.expert_w_gate.size());
+            Q.expert_w_up.resize(L.expert_w_up.size());
+            Q.expert_w_down.resize(L.expert_w_down.size());
+            for (std::size_t e = 0; e < L.expert_w_gate.size(); ++e) {
+                Q.expert_w_gate[e] = quantize_matrix_per_column(L.expert_w_gate[e]);
+                Q.expert_w_up[e] = quantize_matrix_per_column(L.expert_w_up[e]);
+                Q.expert_w_down[e] = quantize_matrix_per_column(L.expert_w_down[e]);
+            }
+        } else {
+            Q.w_gate = quantize_matrix_per_column(L.w_gate);
+            Q.w_up = quantize_matrix_per_column(L.w_up);
+            Q.w_down = quantize_matrix_per_column(L.w_down);
+        }
     }
     return out;
 }
@@ -303,6 +327,8 @@ ModelWeights dequantize_model_weights(const QuantModelWeights& qweights, const M
         auto& L = out.layers[i];
         L.attn_norm = Q.attn_norm.clone();
         L.ffn_norm = Q.ffn_norm.clone();
+        if (Q.post_attn_norm.numel() > 0) L.post_attn_norm = Q.post_attn_norm.clone();
+        if (Q.post_ffn_norm.numel() > 0) L.post_ffn_norm = Q.post_ffn_norm.clone();
         L.wq = dequantize_matrix(Q.wq);
         L.wk = dequantize_matrix(Q.wk);
         L.wv = dequantize_matrix(Q.wv);
@@ -310,9 +336,21 @@ ModelWeights dequantize_model_weights(const QuantModelWeights& qweights, const M
         if (Q.bk.numel() > 0) L.bk = Q.bk.clone();
         if (Q.bv.numel() > 0) L.bv = Q.bv.clone();
         L.wo = dequantize_matrix(Q.wo);
-        L.w_gate = dequantize_matrix(Q.w_gate);
-        L.w_up = dequantize_matrix(Q.w_up);
-        L.w_down = dequantize_matrix(Q.w_down);
+        if (Q.moe_router.numel() > 0 || !Q.expert_w_gate.empty()) {
+            L.moe_router = Q.moe_router.clone();
+            L.expert_w_gate.resize(Q.expert_w_gate.size());
+            L.expert_w_up.resize(Q.expert_w_up.size());
+            L.expert_w_down.resize(Q.expert_w_down.size());
+            for (std::size_t e = 0; e < Q.expert_w_gate.size(); ++e) {
+                L.expert_w_gate[e] = dequantize_matrix(Q.expert_w_gate[e]);
+                L.expert_w_up[e] = dequantize_matrix(Q.expert_w_up[e]);
+                L.expert_w_down[e] = dequantize_matrix(Q.expert_w_down[e]);
+            }
+        } else {
+            L.w_gate = dequantize_matrix(Q.w_gate);
+            L.w_up = dequantize_matrix(Q.w_up);
+            L.w_down = dequantize_matrix(Q.w_down);
+        }
     }
     return out;
 }
@@ -321,9 +359,8 @@ ModelWeights dequantize_model_weights(const QuantModelWeights& qweights, const M
 void Quant4LayerWeights::validate(const ModelConfig& config) const {
     validate_model_config(config);
     const index_t dim = config.dim;
-    const index_t head_dim = config.head_dim();
-    const index_t q_dim = config.n_heads * head_dim;
-    const index_t kv_dim = config.n_kv_heads * head_dim;
+    const index_t q_dim = config.q_dim();
+    const index_t kv_dim = config.kv_dim();
     require_shape(attn_norm, Shape{dim}, "attn_norm");
     require_quant4_shape(wq, dim, q_dim, "wq");
     require_quant4_shape(wk, dim, kv_dim, "wk");
@@ -333,9 +370,28 @@ void Quant4LayerWeights::validate(const ModelConfig& config) const {
     require_optional_bias(bv, kv_dim, config.has_qkv_bias, "bv");
     require_quant4_shape(wo, q_dim, dim, "wo");
     require_shape(ffn_norm, Shape{dim}, "ffn_norm");
-    require_quant4_shape(w_gate, dim, config.ffn_dim, "w_gate");
-    require_quant4_shape(w_up, dim, config.ffn_dim, "w_up");
-    require_quant4_shape(w_down, config.ffn_dim, dim, "w_down");
+    if (config.has_post_norms) {
+        require_shape(post_attn_norm, Shape{dim}, "post_attn_norm");
+        require_shape(post_ffn_norm, Shape{dim}, "post_ffn_norm");
+    }
+    if (config.num_experts > 0) {
+        require_shape(moe_router, Shape{dim, config.num_experts}, "moe_router");
+        if (static_cast<index_t>(expert_w_gate.size()) != config.num_experts ||
+            static_cast<index_t>(expert_w_up.size()) != config.num_experts ||
+            static_cast<index_t>(expert_w_down.size()) != config.num_experts) {
+            throw ShapeError("MoE expert quant4 weight vectors must have length num_experts");
+        }
+        for (index_t e = 0; e < config.num_experts; ++e) {
+            const auto ei = static_cast<std::size_t>(e);
+            require_quant4_shape(expert_w_gate[ei], dim, config.ffn_dim, "expert_w_gate");
+            require_quant4_shape(expert_w_up[ei], dim, config.ffn_dim, "expert_w_up");
+            require_quant4_shape(expert_w_down[ei], config.ffn_dim, dim, "expert_w_down");
+        }
+    } else {
+        require_quant4_shape(w_gate, dim, config.ffn_dim, "w_gate");
+        require_quant4_shape(w_up, dim, config.ffn_dim, "w_up");
+        require_quant4_shape(w_down, config.ffn_dim, dim, "w_down");
+    }
 }
 
 void Quant4ModelWeights::validate(const ModelConfig& config) const {
@@ -369,6 +425,8 @@ Quant4ModelWeights quantize_model_weights_int4(const ModelWeights& weights, inde
         auto& Q = out.layers[i];
         Q.attn_norm = L.attn_norm.clone();
         Q.ffn_norm = L.ffn_norm.clone();
+        if (L.post_attn_norm.numel() > 0) Q.post_attn_norm = L.post_attn_norm.clone();
+        if (L.post_ffn_norm.numel() > 0) Q.post_ffn_norm = L.post_ffn_norm.clone();
         Q.wq = quantize_matrix_int4(L.wq, group_size);
         Q.wk = quantize_matrix_int4(L.wk, group_size);
         Q.wv = quantize_matrix_int4(L.wv, group_size);
@@ -376,9 +434,21 @@ Quant4ModelWeights quantize_model_weights_int4(const ModelWeights& weights, inde
         if (L.bk.numel() > 0) Q.bk = L.bk.clone();
         if (L.bv.numel() > 0) Q.bv = L.bv.clone();
         Q.wo = quantize_matrix_int4(L.wo, group_size);
-        Q.w_gate = quantize_matrix_int4(L.w_gate, group_size);
-        Q.w_up = quantize_matrix_int4(L.w_up, group_size);
-        Q.w_down = quantize_matrix_int4(L.w_down, group_size);
+        if (L.moe_router.numel() > 0 || !L.expert_w_gate.empty()) {
+            Q.moe_router = L.moe_router.clone();
+            Q.expert_w_gate.resize(L.expert_w_gate.size());
+            Q.expert_w_up.resize(L.expert_w_up.size());
+            Q.expert_w_down.resize(L.expert_w_down.size());
+            for (std::size_t e = 0; e < L.expert_w_gate.size(); ++e) {
+                Q.expert_w_gate[e] = quantize_matrix_int4(L.expert_w_gate[e], group_size);
+                Q.expert_w_up[e] = quantize_matrix_int4(L.expert_w_up[e], group_size);
+                Q.expert_w_down[e] = quantize_matrix_int4(L.expert_w_down[e], group_size);
+            }
+        } else {
+            Q.w_gate = quantize_matrix_int4(L.w_gate, group_size);
+            Q.w_up = quantize_matrix_int4(L.w_up, group_size);
+            Q.w_down = quantize_matrix_int4(L.w_down, group_size);
+        }
     }
     return out;
 }
@@ -395,6 +465,8 @@ ModelWeights dequantize_model_weights_int4(const Quant4ModelWeights& qweights, c
         auto& L = out.layers[i];
         L.attn_norm = Q.attn_norm.clone();
         L.ffn_norm = Q.ffn_norm.clone();
+        if (Q.post_attn_norm.numel() > 0) L.post_attn_norm = Q.post_attn_norm.clone();
+        if (Q.post_ffn_norm.numel() > 0) L.post_ffn_norm = Q.post_ffn_norm.clone();
         L.wq = dequantize_matrix4(Q.wq);
         L.wk = dequantize_matrix4(Q.wk);
         L.wv = dequantize_matrix4(Q.wv);
@@ -402,9 +474,21 @@ ModelWeights dequantize_model_weights_int4(const Quant4ModelWeights& qweights, c
         if (Q.bk.numel() > 0) L.bk = Q.bk.clone();
         if (Q.bv.numel() > 0) L.bv = Q.bv.clone();
         L.wo = dequantize_matrix4(Q.wo);
-        L.w_gate = dequantize_matrix4(Q.w_gate);
-        L.w_up = dequantize_matrix4(Q.w_up);
-        L.w_down = dequantize_matrix4(Q.w_down);
+        if (Q.moe_router.numel() > 0 || !Q.expert_w_gate.empty()) {
+            L.moe_router = Q.moe_router.clone();
+            L.expert_w_gate.resize(Q.expert_w_gate.size());
+            L.expert_w_up.resize(Q.expert_w_up.size());
+            L.expert_w_down.resize(Q.expert_w_down.size());
+            for (std::size_t e = 0; e < Q.expert_w_gate.size(); ++e) {
+                L.expert_w_gate[e] = dequantize_matrix4(Q.expert_w_gate[e]);
+                L.expert_w_up[e] = dequantize_matrix4(Q.expert_w_up[e]);
+                L.expert_w_down[e] = dequantize_matrix4(Q.expert_w_down[e]);
+            }
+        } else {
+            L.w_gate = dequantize_matrix4(Q.w_gate);
+            L.w_up = dequantize_matrix4(Q.w_up);
+            L.w_down = dequantize_matrix4(Q.w_down);
+        }
     }
     return out;
 }

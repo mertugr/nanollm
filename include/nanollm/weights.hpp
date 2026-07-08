@@ -44,7 +44,7 @@ struct ModelWeights {
     void validate(const ModelConfig& config) const;
 };
 
-// int8 quantized linears; norms + token embeddings stay f32 for accuracy.
+// int8 quantized linears; norms (+ router) stay f32 for accuracy.
 struct QuantLayerWeights {
     Tensor attn_norm;  // [dim] f32
     QuantMatrix wq;
@@ -54,10 +54,17 @@ struct QuantLayerWeights {
     Tensor bk;
     Tensor bv;
     QuantMatrix wo;
-    Tensor ffn_norm;  // [dim] f32
-    QuantMatrix w_gate;
+    Tensor post_attn_norm;  // Gemma2; empty if unused
+    Tensor ffn_norm;        // [dim] f32
+    QuantMatrix w_gate;     // dense MLP (empty if MoE)
     QuantMatrix w_up;
     QuantMatrix w_down;
+    Tensor post_ffn_norm;  // Gemma2; empty if unused
+    // Mixtral MoE: router f32, expert linears int8
+    Tensor moe_router;
+    std::vector<QuantMatrix> expert_w_gate;
+    std::vector<QuantMatrix> expert_w_up;
+    std::vector<QuantMatrix> expert_w_down;
 
     void validate(const ModelConfig& config) const;
 };
@@ -73,7 +80,7 @@ struct QuantModelWeights {
     void validate(const ModelConfig& config) const;
 };
 
-// int4 group-wise linears; norms + embeddings f32.
+// int4 group-wise linears; norms (+ router) f32.
 struct Quant4LayerWeights {
     Tensor attn_norm;
     QuantMatrix4 wq;
@@ -83,10 +90,16 @@ struct Quant4LayerWeights {
     Tensor bk;
     Tensor bv;
     QuantMatrix4 wo;
+    Tensor post_attn_norm;
     Tensor ffn_norm;
     QuantMatrix4 w_gate;
     QuantMatrix4 w_up;
     QuantMatrix4 w_down;
+    Tensor post_ffn_norm;
+    Tensor moe_router;
+    std::vector<QuantMatrix4> expert_w_gate;
+    std::vector<QuantMatrix4> expert_w_up;
+    std::vector<QuantMatrix4> expert_w_down;
 
     void validate(const ModelConfig& config) const;
 };
