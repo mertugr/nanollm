@@ -422,14 +422,21 @@ NANOLLM_TEST(ops_rope_longrope_switches_factors_by_seq_len) {
 
 NANOLLM_TEST(ops_matmul_thread_env_smoke) {
     // Ensure multi-thread path produces same result as single-thread for a larger matmul.
+    // N>=256 and M*N*K >= 1<<18 to hit the parallel branch + thread pool.
     setenv("NANOLLM_NUM_THREADS", "1", 1);
-    Tensor a = Tensor::empty({4, 128});
-    Tensor b = Tensor::empty({128, 256});
+    Tensor a = Tensor::empty({8, 256});
+    Tensor b = Tensor::empty({256, 256});
     fill_synthetic(a, 1, 0.01f);
     fill_synthetic(b, 2, 0.01f);
     Tensor y1 = matmul(a, b);
     setenv("NANOLLM_NUM_THREADS", "4", 1);
     Tensor y4 = matmul(a, b);
     EXPECT_TRUE(max_abs_diff(y1, y4) < 1e-4f);
+    // Pool reuse: second parallel call must also match.
+    Tensor y4b = matmul(a, b);
+    EXPECT_TRUE(max_abs_diff(y1, y4b) < 1e-4f);
+    setenv("NANOLLM_NUM_THREADS", "2", 1);
+    Tensor y2 = matmul(a, b);
+    EXPECT_TRUE(max_abs_diff(y1, y2) < 1e-4f);
     setenv("NANOLLM_NUM_THREADS", "1", 1);
 }

@@ -93,4 +93,22 @@ GenerateResult generate_text(LlamaModel& model,
     return result;
 }
 
+std::string decode_generated_text(const Tokenizer& tokenizer, const GenerateResult& result) {
+    if (result.generated_tokens <= 0 ||
+        result.prompt_tokens < 0 ||
+        static_cast<std::size_t>(result.prompt_tokens) > result.token_ids.size()) {
+        return {};
+    }
+    const auto begin = result.token_ids.begin() + static_cast<std::ptrdiff_t>(result.prompt_tokens);
+    std::vector<index_t> gen(begin, result.token_ids.end());
+    // Drop trailing specials (eos / im_end) so history stays clean for the next turn.
+    while (!gen.empty() && tokenizer.is_special(gen.back())) {
+        gen.pop_back();
+    }
+    if (gen.empty()) {
+        return {};
+    }
+    return tokenizer.decode(gen, /*skip_special=*/true);
+}
+
 }  // namespace nanollm

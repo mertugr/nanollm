@@ -33,6 +33,7 @@ void print_usage(const char* argv0) {
         << "  --system <text>          optional system message for chat\n"
         << "  --stop-ids 1,2,3         extra/override stop token ids\n"
         << "  --allow-approx-chat      allow C++ chatml/llama3 formatters when HF jinja exists\n"
+        << "  --no-history             interactive: do not accumulate multi-turn history\n"
         << "\nExport (Python):\n"
         << "  python3 tools/export_checkpoint.py --hf <model_id> --model-out m.nanollm --tokenizer-out t.nllmtok\n"
         << "  python3 tools/hf_parity.py --hf <model_id> --model m.nanollm --tokenizer t.nllmtok --bin ./build/nanollm\n"
@@ -168,41 +169,63 @@ int cmd_dump_logits(int argc, char** argv) {
     return 0;
 }
 
-int run_generate_prompt(int argc, char** argv, const std::string& prompt) {
+struct GenerateSession {
+    nanollm::LlamaModel model;
+    nanollm::Tokenizer tokenizer;
+    nanollm::ModelMeta meta;
+    nanollm::RuntimeOptions runtime;
+    nanollm::GenerateConfig cfg;
+
+    GenerateSession(nanollm::LlamaModel m, nanollm::Tokenizer t)
+        : model(std::move(m)), tokenizer(std::move(t)) {}
+};
+
+GenerateSession load_generate_session(int argc, char** argv) {
     const std::string model_path = require_arg(argc, argv, "--model");
     const std::string tok_path = require_arg(argc, argv, "--tokenizer");
     auto file = nanollm::load_model(model_path);
     const auto format_version = file.format_version;
-    nanollm::LlamaModel model = make_model_from_file(std::move(file));
-    nanollm::Tokenizer tokenizer = nanollm::Tokenizer::load(tok_path);
-    ensure_vocab(tokenizer, model);
-    const auto meta = load_meta_optional(argc, argv, model_path);
-    nanollm::check_artifact_consistency(model.config(), format_version, tokenizer,
-                                        tokenizer.format_version(), meta);
-    const auto runtime = resolve_from_cli(argc, argv, meta, tokenizer);
-    nanollm::GenerateConfig cfg;
-    apply_sampler_cli(argc, argv, cfg);
-    nanollm::apply_runtime_to_generate(runtime, cfg);
+    GenerateSession session(make_model_from_file(std::move(file)), nanollm::Tokenizer::load(tok_path));
+    ensure_vocab(session.tokenizer, session.model);
+    session.meta = load_meta_optional(argc, argv, model_path);
+    nanollm::check_artifact_consistency(session.model.config(), format_version, session.tokenizer,
+                                        session.tokenizer.format_version(), session.meta);
+    session.runtime = resolve_from_cli(argc, argv, session.meta, session.tokenizer);
+    apply_sampler_cli(argc, argv, session.cfg);
+    nanollm::apply_runtime_to_generate(session.runtime, session.cfg);
+    return session;
+}
 
+nanollm::GenerateResult run_generate_on_session(GenerateSession& session, const std::string& prompt,
+                                                bool print_stats) {
     const auto t0 = std::chrono::steady_clock::now();
-    const auto result = nanollm::generate_text(model, tokenizer, prompt, cfg,
-                                               [](nanollm::index_t, const std::string& piece) {
-                                                   if (!piece.empty()) {
-                                                       std::cout << piece << std::flush;
-                                                   }
-                                               });
+    const auto result = nanollm::generate_text(
+        session.model, session.tokenizer, prompt, session.cfg,
+        [](nanollm::index_t, const std::string& piece) {
+            if (!piece.empty()) {
+                std::cout << piece << std::flush;
+            }
+        });
     const auto t1 = std::chrono::steady_clock::now();
     const double secs = std::chrono::duration<double>(t1 - t0).count();
     std::cout << "\n";
-    std::cerr << "prompt_tokens=" << result.prompt_tokens
-              << " generated_tokens=" << result.generated_tokens << " secs=" << secs;
-    if (result.generated_tokens > 0 && secs > 0.0) {
-        std::cerr << " tok/s=" << (static_cast<double>(result.generated_tokens) / secs);
+    if (print_stats) {
+        std::cerr << "prompt_tokens=" << result.prompt_tokens
+                  << " generated_tokens=" << result.generated_tokens << " secs=" << secs;
+        if (result.generated_tokens > 0 && secs > 0.0) {
+            std::cerr << " tok/s=" << (static_cast<double>(result.generated_tokens) / secs);
+        }
+        std::cerr << " chat_family=" << session.runtime.chat_family
+                  << " space_marker=" << session.tokenizer.space_marker()
+                  << " backend=" << static_cast<int>(session.tokenizer.backend())
+                  << " score_bpe=" << (session.tokenizer.uses_score_bpe() ? 1 : 0) << "\n";
     }
-    std::cerr << " chat_family=" << runtime.chat_family
-              << " space_marker=" << tokenizer.space_marker()
-              << " backend=" << static_cast<int>(tokenizer.backend())
-              << " score_bpe=" << (tokenizer.uses_score_bpe() ? 1 : 0) << "\n";
+    return result;
+}
+
+int run_generate_prompt(int argc, char** argv, const std::string& prompt) {
+    auto session = load_generate_session(argc, argv);
+    run_generate_on_session(session, prompt, /*print_stats=*/true);
     return 0;
 }
 
@@ -217,20 +240,13 @@ std::string resolve_chat_family(int argc, char** argv, const nanollm::ModelMeta&
     return meta.chat_family.empty() ? "chatml" : meta.chat_family;
 }
 
-std::string build_chat_prompt(const std::string& family, const std::string& system,
-                              const std::string& user) {
-    std::vector<nanollm::ChatMessage> messages;
-    if (!system.empty()) messages.push_back({"system", system});
-    messages.push_back({"user", user});
-    return nanollm::format_chat(family, messages);
-}
-
 int cmd_chat(int argc, char** argv) {
     const std::string model_path = require_arg(argc, argv, "--model");
-    const auto meta = load_meta_optional(argc, argv, model_path);
+    const auto meta_peek = load_meta_optional(argc, argv, model_path);
     const bool allow_approx = has_flag(argc, argv, "--allow-approx-chat");
     const bool interactive = has_flag(argc, argv, "--interactive") || has_flag(argc, argv, "-i");
-    std::string family = resolve_chat_family(argc, argv, meta);
+    const bool no_history = has_flag(argc, argv, "--no-history");
+    std::string family = resolve_chat_family(argc, argv, meta_peek);
 
     // Phi-3 and other full-jinja models: refuse approximate formatters unless allowed.
     if (family == "hf_jinja" && !allow_approx) {
@@ -245,40 +261,73 @@ int cmd_chat(int argc, char** argv) {
     // Prefer embedded default system so C++ chatml is usable without Python for ChatML models.
     const bool can_use_embedded =
         (family == "chatml" || family == "llama3" || family == "tinyllama" || family == "raw") &&
-        (!meta.has_chat_template || !meta.default_system.empty() || allow_approx);
+        (!meta_peek.has_chat_template || !meta_peek.default_system.empty() || allow_approx);
 
-    if (meta.has_chat_template && !can_use_embedded && !allow_approx) {
+    if (meta_peek.has_chat_template && !can_use_embedded && !allow_approx) {
         std::cerr << "warning: using C++ chat formatter; for exact HF template quality use "
                      "tools/hf_render_chat.py (or ensure default_system is in meta).\n";
     }
 
     auto resolve_system = [&](const std::string& cli_system) -> std::string {
         if (!cli_system.empty()) return cli_system;
-        return meta.default_system;
+        return meta_peek.default_system;
     };
 
+    // Load model/tokenizer once for single-shot and interactive paths.
+    auto session = load_generate_session(argc, argv);
+    const std::string system = resolve_system(get_arg(argc, argv, "--system", ""));
+
     if (interactive) {
-        // Independent single-turn generates (no conversation history / persistent KV).
-        std::cerr << "nanollm interactive chat (single-turn, family=" << family
+        std::cerr << "nanollm interactive chat (family=" << family
+                  << (no_history ? ", no-history" : ", multi-turn history")
                   << "). Empty line or Ctrl-D to exit.\n";
+        std::vector<nanollm::ChatMessage> history;
+        if (!system.empty()) {
+            history.push_back({"system", system});
+        }
         std::string line;
         while (true) {
             std::cerr << "user> " << std::flush;
             if (!std::getline(std::cin, line)) break;
             if (line.empty()) break;
-            const std::string system = resolve_system(get_arg(argc, argv, "--system", ""));
-            const std::string prompt = build_chat_prompt(family, system, line);
+
+            std::vector<nanollm::ChatMessage> messages;
+            if (no_history) {
+                if (!system.empty()) messages.push_back({"system", system});
+                messages.push_back({"user", line});
+            } else {
+                history.push_back({"user", line});
+                messages = history;
+            }
+            const std::string prompt = nanollm::format_chat(family, messages);
             std::cerr << "assistant> " << std::flush;
-            // Reload model each turn (simple path; load once is a follow-up).
-            if (run_generate_prompt(argc, argv, prompt) != 0) return 1;
+            // Each turn is a full prefill+decode with reset_cache inside generate_tokens.
+            // History is textual (re-encoded), not a persistent KV multi-turn session.
+            try {
+                const auto result = run_generate_on_session(session, prompt, /*print_stats=*/false);
+                if (!no_history) {
+                    const std::string reply =
+                        nanollm::decode_generated_text(session.tokenizer, result);
+                    history.push_back({"assistant", reply});
+                }
+            } catch (const std::exception& ex) {
+                std::cerr << "\nerror: " << ex.what()
+                          << " (try --no-history, shorter turns, or a larger context model)\n";
+                // Drop the user turn we just appended so the next prompt can recover.
+                if (!no_history && !history.empty() && history.back().role == "user") {
+                    history.pop_back();
+                }
+            }
         }
         return 0;
     }
 
     const std::string user = require_arg(argc, argv, "--user");
-    const std::string system = resolve_system(get_arg(argc, argv, "--system", ""));
-    const std::string prompt = build_chat_prompt(family, system, user);
-    return run_generate_prompt(argc, argv, prompt);
+    std::vector<nanollm::ChatMessage> messages;
+    if (!system.empty()) messages.push_back({"system", system});
+    messages.push_back({"user", user});
+    run_generate_on_session(session, nanollm::format_chat(family, messages), /*print_stats=*/true);
+    return 0;
 }
 
 int cmd_write_synthetic(int argc, char** argv) {

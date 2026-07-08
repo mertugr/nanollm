@@ -117,23 +117,38 @@ std::string detect_space_marker(const std::unordered_map<std::string, index_t>& 
 bool utf8_next(const std::string& s, std::size_t& i, char32_t& cp) {
     if (i >= s.size()) return false;
     const auto c0 = static_cast<unsigned char>(s[i]);
-    if (c0 < 0x80) { cp = c0; ++i; return true; }
+    if (c0 < 0x80) {
+        cp = static_cast<char32_t>(c0);
+        ++i;
+        return true;
+    }
     if ((c0 & 0xE0) == 0xC0 && i + 1 < s.size()) {
-        cp = (c0 & 0x1F) << 6 | (static_cast<unsigned char>(s[i + 1]) & 0x3F);
-        i += 2; return true;
+        const unsigned u = (static_cast<unsigned>(c0 & 0x1F) << 6) |
+                           (static_cast<unsigned>(static_cast<unsigned char>(s[i + 1]) & 0x3F));
+        cp = static_cast<char32_t>(u);
+        i += 2;
+        return true;
     }
     if ((c0 & 0xF0) == 0xE0 && i + 2 < s.size()) {
-        cp = (c0 & 0x0F) << 12 | (static_cast<unsigned char>(s[i + 1]) & 0x3F) << 6 |
-             (static_cast<unsigned char>(s[i + 2]) & 0x3F);
-        i += 3; return true;
+        const unsigned u = (static_cast<unsigned>(c0 & 0x0F) << 12) |
+                           (static_cast<unsigned>(static_cast<unsigned char>(s[i + 1]) & 0x3F) << 6) |
+                           (static_cast<unsigned>(static_cast<unsigned char>(s[i + 2]) & 0x3F));
+        cp = static_cast<char32_t>(u);
+        i += 3;
+        return true;
     }
     if ((c0 & 0xF8) == 0xF0 && i + 3 < s.size()) {
-        cp = (c0 & 0x07) << 18 | (static_cast<unsigned char>(s[i + 1]) & 0x3F) << 12 |
-             (static_cast<unsigned char>(s[i + 2]) & 0x3F) << 6 |
-             (static_cast<unsigned char>(s[i + 3]) & 0x3F);
-        i += 4; return true;
+        const unsigned u = (static_cast<unsigned>(c0 & 0x07) << 18) |
+                           (static_cast<unsigned>(static_cast<unsigned char>(s[i + 1]) & 0x3F) << 12) |
+                           (static_cast<unsigned>(static_cast<unsigned char>(s[i + 2]) & 0x3F) << 6) |
+                           (static_cast<unsigned>(static_cast<unsigned char>(s[i + 3]) & 0x3F));
+        cp = static_cast<char32_t>(u);
+        i += 4;
+        return true;
     }
-    cp = c0; ++i; return true;
+    cp = static_cast<char32_t>(c0);
+    ++i;
+    return true;
 }
 
 bool is_letter_cp(char32_t cp) {

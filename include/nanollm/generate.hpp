@@ -39,4 +39,7 @@ GenerateResult generate_tokens(LlamaModel& model,
                                const GenerateConfig& config = {},
                                const std::function<void(index_t token)>& on_token = {});
 
+// Decode only newly sampled tokens (after prompt_tokens) for multi-turn history / display.
+std::string decode_generated_text(const Tokenizer& tokenizer, const GenerateResult& result);
+
 }  // namespace nanollm

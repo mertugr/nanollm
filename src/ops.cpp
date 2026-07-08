@@ -2,8 +2,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <mutex>
+#include <queue>
 #include <string>
 #include <thread>
 #include <vector>
@@ -40,27 +44,31 @@ void store_strided(Tensor& t, index_t i0, index_t i1, f32 v) {
     t.data()[i0 * t.strides()[0] + i1 * t.strides()[1]] = v;
 }
 
+// Panel over columns [j0, j_max); tiles j by kBlockN for cache locality.
 void matmul_blocked_panel(const f32* a, const f32* b, f32* c, index_t M, index_t N, index_t K,
                           index_t j0, index_t j_max) {
-    for (index_t i0 = 0; i0 < M; i0 += kBlockM) {
-        const index_t i_max = std::min(i0 + kBlockM, M);
-        for (index_t k0 = 0; k0 < K; k0 += kBlockK) {
-            const index_t k_max = std::min(k0 + kBlockK, K);
-            for (index_t i = i0; i < i_max; ++i) {
-                const f32* a_row = a + i * K;
-                f32* c_row = c + i * N;
-                for (index_t k = k0; k < k_max; ++k) {
-                    const f32 aik = a_row[k];
-                    const f32* b_row = b + k * N;
-                    index_t j = j0;
-                    for (; j + 3 < j_max; j += 4) {
-                        c_row[j] += aik * b_row[j];
-                        c_row[j + 1] += aik * b_row[j + 1];
-                        c_row[j + 2] += aik * b_row[j + 2];
-                        c_row[j + 3] += aik * b_row[j + 3];
-                    }
-                    for (; j < j_max; ++j) {
-                        c_row[j] += aik * b_row[j];
+    for (index_t jb = j0; jb < j_max; jb += kBlockN) {
+        const index_t j_end = std::min(jb + kBlockN, j_max);
+        for (index_t i0 = 0; i0 < M; i0 += kBlockM) {
+            const index_t i_max = std::min(i0 + kBlockM, M);
+            for (index_t k0 = 0; k0 < K; k0 += kBlockK) {
+                const index_t k_max = std::min(k0 + kBlockK, K);
+                for (index_t i = i0; i < i_max; ++i) {
+                    const f32* a_row = a + i * K;
+                    f32* c_row = c + i * N;
+                    for (index_t k = k0; k < k_max; ++k) {
+                        const f32 aik = a_row[k];
+                        const f32* b_row = b + k * N;
+                        index_t j = jb;
+                        for (; j + 3 < j_end; j += 4) {
+                            c_row[j] += aik * b_row[j];
+                            c_row[j + 1] += aik * b_row[j + 1];
+                            c_row[j + 2] += aik * b_row[j + 2];
+                            c_row[j + 3] += aik * b_row[j + 3];
+                        }
+                        for (; j < j_end; ++j) {
+                            c_row[j] += aik * b_row[j];
+                        }
                     }
                 }
             }
@@ -70,6 +78,7 @@ void matmul_blocked_panel(const f32* a, const f32* b, f32* c, index_t M, index_t
 
 unsigned matmul_thread_count() {
     // NANOLLM_NUM_THREADS=1 disables parallelism; default = hardware concurrency (capped).
+    // Re-read env each call so tests/users can change it without process restart.
     const char* env = std::getenv("NANOLLM_NUM_THREADS");
     unsigned hw = std::thread::hardware_concurrency();
     if (hw == 0) hw = 1;
@@ -81,6 +90,83 @@ unsigned matmul_thread_count() {
     return static_cast<unsigned>(std::min<int>(v, static_cast<int>(hw)));
 }
 
+// Process-wide job-queue pool: avoids spawn/join on every large matmul.
+class MatmulThreadPool {
+public:
+    static MatmulThreadPool& instance() {
+        static MatmulThreadPool pool;
+        return pool;
+    }
+
+    void parallel(unsigned ntasks, const std::function<void(unsigned)>& fn) {
+        if (ntasks <= 1) {
+            fn(0);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            pending_ = static_cast<int>(ntasks);
+            for (unsigned i = 0; i < ntasks; ++i) {
+                jobs_.push([&, i]() { fn(i); });
+            }
+        }
+        cv_job_.notify_all();
+        std::unique_lock<std::mutex> lock(mu_);
+        cv_idle_.wait(lock, [&]() { return pending_ == 0; });
+    }
+
+    ~MatmulThreadPool() {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            stop_ = true;
+        }
+        cv_job_.notify_all();
+        for (auto& t : workers_) {
+            if (t.joinable()) t.join();
+        }
+    }
+
+private:
+    MatmulThreadPool() {
+        unsigned n = std::thread::hardware_concurrency();
+        if (n == 0) n = 4;
+        n = std::min(n, 8u);
+        workers_.reserve(n);
+        for (unsigned i = 0; i < n; ++i) {
+            workers_.emplace_back([this]() { worker_loop(); });
+        }
+    }
+
+    void worker_loop() {
+        for (;;) {
+            std::function<void()> job;
+            {
+                std::unique_lock<std::mutex> lock(mu_);
+                cv_job_.wait(lock, [&]() { return stop_ || !jobs_.empty(); });
+                if (stop_ && jobs_.empty()) return;
+                if (jobs_.empty()) continue;
+                job = std::move(jobs_.front());
+                jobs_.pop();
+            }
+            job();
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                if (--pending_ == 0) {
+                    cv_idle_.notify_all();
+                }
+            }
+        }
+    }
+
+    std::mutex mu_;
+    std::condition_variable cv_job_;
+    std::condition_variable cv_idle_;
+    std::vector<std::thread> workers_;
+    std::queue<std::function<void()>> jobs_;
+    int pending_ = 0;
+    bool stop_ = false;
+};
+
 void matmul_blocked_contiguous(const f32* a, const f32* b, f32* c, index_t M, index_t N, index_t K) {
     std::memset(c, 0, static_cast<std::size_t>(M * N) * sizeof(f32));
     const unsigned nthreads = matmul_thread_count();
@@ -90,16 +176,14 @@ void matmul_blocked_contiguous(const f32* a, const f32* b, f32* c, index_t M, in
         matmul_blocked_panel(a, b, c, M, N, K, 0, N);
         return;
     }
-    std::vector<std::thread> threads;
-    threads.reserve(nthreads);
-    const index_t chunk = (N + static_cast<index_t>(nthreads) - 1) / static_cast<index_t>(nthreads);
-    for (unsigned t = 0; t < nthreads; ++t) {
+    const index_t chunk =
+        (N + static_cast<index_t>(nthreads) - 1) / static_cast<index_t>(nthreads);
+    MatmulThreadPool::instance().parallel(nthreads, [&](unsigned t) {
         const index_t j0 = static_cast<index_t>(t) * chunk;
-        if (j0 >= N) break;
+        if (j0 >= N) return;
         const index_t j_max = std::min(j0 + chunk, N);
-        threads.emplace_back([=]() { matmul_blocked_panel(a, b, c, M, N, K, j0, j_max); });
-    }
-    for (auto& th : threads) th.join();
+        matmul_blocked_panel(a, b, c, M, N, K, j0, j_max);
+    });
 }
 
 void matmul_strided(const Tensor& a, const Tensor& b, Tensor& out) {
