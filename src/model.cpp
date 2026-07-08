@@ -833,7 +833,289 @@ Tensor LlamaModel::forward_layer(index_t layer, const Tensor& x, index_t pos) {
 }
 
 Tensor LlamaModel::forward_token(index_t token_id, index_t pos) {
-    ensure_cache_ready(pos);
+    return forward_token(cache_, token_id, pos);
+}
+
+void BatchScratch::ensure(const ModelConfig& config, index_t rows) {
+    if (rows < 0) {
+        throw ValueError("BatchScratch rows must be non-negative");
+    }
+    if (rows == 0) {
+        return;
+    }
+    if (capacity >= rows && !x.empty()) {
+        return;
+    }
+    const index_t head_dim = config.head_dim();
+    const index_t q_dim = config.n_heads * head_dim;
+    const index_t kv_dim = config.n_kv_heads * head_dim;
+    // Grow with a little headroom to avoid thrashing.
+    const index_t cap = std::max(rows, std::max<index_t>(capacity * 2, 8));
+    capacity = cap;
+    x = Tensor::empty({cap, config.dim});
+    x_norm = Tensor::empty({cap, config.dim});
+    q = Tensor::empty({cap, q_dim});
+    k = Tensor::empty({cap, kv_dim});
+    v = Tensor::empty({cap, kv_dim});
+    attn_heads = Tensor::empty({cap, q_dim});
+    attn_vec = Tensor::empty({cap, config.dim});
+    attn_out = Tensor::empty({cap, config.dim});
+    gate = Tensor::empty({cap, config.ffn_dim});
+    up = Tensor::empty({cap, config.ffn_dim});
+    hidden = Tensor::empty({cap, config.ffn_dim});
+    ffn_out = Tensor::empty({cap, config.dim});
+}
+
+void BatchScratch::ensure_logits(const ModelConfig& config, index_t rows) {
+    if (rows < 0) {
+        throw ValueError("BatchScratch rows must be non-negative");
+    }
+    if (rows == 0 || (logits_capacity >= rows && !logits.empty())) {
+        return;
+    }
+    const index_t cap = std::max(rows, std::max<index_t>(logits_capacity * 2, 8));
+    logits_capacity = cap;
+    logits = Tensor::empty({cap, config.vocab_size});
+}
+
+namespace {
+
+void add_bias_rows(Tensor& mat, const Tensor& bias) {
+    if (bias.empty()) return;
+    if (mat.ndim() != 2 || bias.ndim() != 1 || mat.size(1) != bias.size(0)) {
+        throw ShapeError("add_bias_rows shape mismatch");
+    }
+    const index_t T = mat.size(0);
+    const index_t N = mat.size(1);
+    f32* m = mat.data();
+    const f32* b = bias.data();
+    for (index_t t = 0; t < T; ++t) {
+        f32* row = m + t * N;
+        for (index_t n = 0; n < N; ++n) {
+            row[n] += b[n];
+        }
+    }
+}
+
+void linear_rows(const Tensor& x, const Tensor& weight, Tensor& out) {
+    // x [T,K], weight [K,N], out [T,N]
+    matmul(x, weight, out);
+}
+
+void linear_rows(const Tensor& x, const QuantMatrix& weight, Tensor& out) {
+    matmul_f32_i8(x, weight, out);
+}
+
+void linear_rows(const Tensor& x, const QuantMatrix4& weight, Tensor& out) {
+    matmul_f32_i4(x, weight, out);
+}
+
+template <typename LayerW>
+void attention_prefill(const Tensor& x_rows,  // [T, dim]
+                       const LayerW& weights,
+                       const ModelConfig& config,
+                       index_t layer,
+                       index_t start_pos,
+                       KVCache& cache,
+                       BatchScratch& scratch,
+                       Tensor& out_rows) {  // [T, dim]
+    const index_t T = x_rows.size(0);
+    const index_t dim = config.dim;
+    const index_t head_dim = config.head_dim();
+    const index_t n_heads = config.n_heads;
+    const index_t n_kv = config.n_kv_heads;
+    const f32 scale = config.attention_scale();
+    const index_t window =
+        config.layer_uses_sliding(layer) ? config.sliding_window : 0;
+    const index_t q_dim = n_heads * head_dim;
+    const index_t kv_dim = n_kv * head_dim;
+
+    Tensor x = x_rows.slice(0, 0, T);
+    Tensor x_norm = scratch.x_norm.slice(0, 0, T);
+    Tensor q = scratch.q.slice(0, 0, T);
+    Tensor k = scratch.k.slice(0, 0, T);
+    Tensor v = scratch.v.slice(0, 0, T);
+    Tensor attn_heads = scratch.attn_heads.slice(0, 0, T);
+    Tensor attn_vec = scratch.attn_vec.slice(0, 0, T);
+    Tensor attn_out = scratch.attn_out.slice(0, 0, T);
+
+    rmsnorm(x, weights.attn_norm, x_norm, config.norm_eps, config.rms_norm_style);
+    linear_rows(x_norm, weights.wq, q);
+    linear_rows(x_norm, weights.wk, k);
+    linear_rows(x_norm, weights.wv, v);
+    if (config.has_qkv_bias) {
+        add_bias_rows(q, weights.bq);
+        add_bias_rows(k, weights.bk);
+        add_bias_rows(v, weights.bv);
+    }
+
+    Tensor q_view = q.view({T, n_heads, head_dim});
+    Tensor k_view = k.view({T, n_kv, head_dim});
+    Tensor v_view = v.view({T, n_kv, head_dim});
+    if (rope_inv_freq_depends_on_seq_len(config.rope_scaling)) {
+        // Match the per-token decode path exactly: each position selects its
+        // inv_freq table with seq_len = pos + 1 (LongRoPE switches short/long
+        // factors per position; a single table for the whole batch would rotate
+        // early positions with the wrong factors on long prompts).
+        for (index_t t = 0; t < T; ++t) {
+            const index_t pos = start_pos + t;
+            Tensor q_row = q.slice(0, t, t + 1).view({n_heads, head_dim});
+            Tensor k_row = k.slice(0, t, t + 1).view({n_kv, head_dim});
+            rope_inplace(q_row, pos, config, /*seq_len=*/pos + 1);
+            rope_inplace(k_row, pos, config, /*seq_len=*/pos + 1);
+        }
+    } else {
+        const index_t rope_seq = start_pos + T;
+        rope_inplace(q_view, start_pos, config, rope_seq);
+        rope_inplace(k_view, start_pos, config, rope_seq);
+    }
+
+    cache.write_range(layer, start_pos, k_view, v_view);
+
+    const index_t total_kv = start_pos + T;
+    const Tensor k_all = cache.k_upto(layer, total_kv - 1);
+    const Tensor v_all = cache.v_upto(layer, total_kv - 1);
+    Tensor attn_view = attn_heads.view({T, n_heads, head_dim});
+    fused_attention_causal(q_view, k_all, v_all, attn_view, scale, start_pos, /*kv_pos0=*/0, window,
+                           config.attn_logit_softcap);
+
+    // wo: [q_dim, dim]; attn_heads is [T, q_dim]
+    linear_rows(attn_heads, weights.wo, attn_vec);
+    if (config.has_post_norms) {
+        rmsnorm(attn_vec, weights.post_attn_norm, attn_out, config.norm_eps, config.rms_norm_style);
+        add(x, attn_out, out_rows);
+    } else {
+        add(x, attn_vec, out_rows);
+    }
+    (void)dim;
+    (void)q_dim;
+    (void)kv_dim;
+}
+
+template <typename LayerW>
+void ffn_prefill(const Tensor& x_rows, const LayerW& weights, const ModelConfig& config,
+                 BatchScratch& scratch, Tensor& out_rows) {
+    const index_t T = x_rows.size(0);
+    const index_t dim = config.dim;
+    Tensor x = x_rows.slice(0, 0, T);
+    Tensor x_norm = scratch.x_norm.slice(0, 0, T);
+    Tensor gate = scratch.gate.slice(0, 0, T);
+    Tensor up = scratch.up.slice(0, 0, T);
+    Tensor hidden = scratch.hidden.slice(0, 0, T);
+    Tensor ffn_out = scratch.ffn_out.slice(0, 0, T);
+    Tensor tmp = scratch.attn_vec.slice(0, 0, T);
+
+    rmsnorm(x, weights.ffn_norm, x_norm, config.norm_eps, config.rms_norm_style);
+
+    if (config.num_experts > 0) {
+        // MoE: per-token routing (batch expert GEMMs would need grouping; correct first).
+        ffn_out.fill(0.0f);
+        for (index_t t = 0; t < T; ++t) {
+            Tensor xn = x_norm.slice(0, t, t + 1).view({dim});
+            Tensor fo = ffn_out.slice(0, t, t + 1).view({dim});
+            // Reuse single-row path via temporary ForwardScratch-like buffers in batch scratch.
+            Tensor g = gate.slice(0, t, t + 1).view({config.ffn_dim});
+            Tensor u = up.slice(0, t, t + 1).view({config.ffn_dim});
+            Tensor h = hidden.slice(0, t, t + 1).view({config.ffn_dim});
+            Tensor av = tmp.slice(0, t, t + 1).view({dim});
+
+            const index_t E = config.num_experts;
+            const index_t top_k = config.num_experts_per_tok;
+            if (E > 256) throw ValueError("num_experts > 256 not supported");
+            f32 router_logits[256];
+            f32 router_probs[256];
+            const f32* xnd = xn.data();
+            const f32* rw = weights.moe_router.data();
+            for (index_t e = 0; e < E; ++e) {
+                f32 s = 0.0f;
+                for (index_t d = 0; d < dim; ++d) s += xnd[d] * rw[d * E + e];
+                router_logits[e] = s;
+            }
+            f32 maxv = router_logits[0];
+            for (index_t e = 1; e < E; ++e) maxv = std::max(maxv, router_logits[e]);
+            f32 sum = 0.0f;
+            for (index_t e = 0; e < E; ++e) {
+                router_probs[e] = std::exp(router_logits[e] - maxv);
+                sum += router_probs[e];
+            }
+            const f32 inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+            for (index_t e = 0; e < E; ++e) router_probs[e] *= inv;
+            index_t idx[256];
+            f32 wts[256];
+            for (index_t e = 0; e < E; ++e) idx[e] = e;
+            for (index_t k = 0; k < top_k; ++k) {
+                index_t best = k;
+                for (index_t e = k + 1; e < E; ++e) {
+                    if (router_probs[idx[e]] > router_probs[idx[best]]) best = e;
+                }
+                std::swap(idx[k], idx[best]);
+            }
+            f32 wsum = 0.0f;
+            for (index_t k = 0; k < top_k; ++k) {
+                wts[k] = router_probs[idx[k]];
+                wsum += wts[k];
+            }
+            const f32 winv = wsum > 0.0f ? 1.0f / wsum : 0.0f;
+            for (index_t k = 0; k < top_k; ++k) wts[k] *= winv;
+
+            fo.fill(0.0f);
+            for (index_t k = 0; k < top_k; ++k) {
+                const auto ei = static_cast<std::size_t>(idx[k]);
+                linear(xn, weights.expert_w_gate[ei], g);
+                linear(xn, weights.expert_w_up[ei], u);
+                silu(g, h);
+                mul(h, u, h);
+                linear(h, weights.expert_w_down[ei], av);
+                const f32 wk = wts[k];
+                f32* acc = fo.data();
+                const f32* src = av.data();
+                for (index_t d = 0; d < dim; ++d) acc[d] += wk * src[d];
+            }
+        }
+    } else {
+        linear_rows(x_norm, weights.w_gate, gate);
+        linear_rows(x_norm, weights.w_up, up);
+        if (config.hidden_act == HiddenAct::GeluTanh) {
+            gelu_tanh(gate, hidden);
+        } else {
+            silu(gate, hidden);
+        }
+        mul(hidden, up, hidden);
+        linear_rows(hidden, weights.w_down, ffn_out);
+    }
+
+    if (config.has_post_norms) {
+        rmsnorm(ffn_out, weights.post_ffn_norm, tmp, config.norm_eps, config.rms_norm_style);
+        add(x, tmp, out_rows);
+    } else {
+        add(x, ffn_out, out_rows);
+    }
+}
+
+template <typename LayerW>
+void transformer_block_prefill(const Tensor& x_rows, const LayerW& weights, const ModelConfig& config,
+                               index_t layer, index_t start_pos, KVCache& cache, BatchScratch& scratch,
+                               Tensor& out_rows) {
+    const index_t T = x_rows.size(0);
+    Tensor mid = scratch.attn_out.slice(0, 0, T);
+    attention_prefill(x_rows, weights, config, layer, start_pos, cache, scratch, mid);
+    ffn_prefill(mid, weights, config, scratch, out_rows);
+}
+
+}  // namespace
+
+void LlamaModel::ensure_cache_ready(const KVCache& cache, index_t pos) {
+    if (pos != cache.seq_len()) {
+        throw ValueError("forward requires pos == cache.seq_len() (got pos=" + std::to_string(pos) +
+                         ", seq_len=" + std::to_string(cache.seq_len()) + ")");
+    }
+    if (pos >= config_.context_len) {
+        throw ValueError("position exceeds context_len");
+    }
+}
+
+Tensor LlamaModel::forward_token(KVCache& cache, index_t token_id, index_t pos) {
+    ensure_cache_ready(cache, pos);
     if (token_id < 0 || token_id >= config_.vocab_size) {
         throw IndexError("token id out of range");
     }
@@ -854,13 +1136,13 @@ Tensor LlamaModel::forward_token(index_t token_id, index_t pos) {
     for (index_t layer = 0; layer < config_.n_layers; ++layer) {
         if (kind_ == ModelWeightKind::Int8) {
             transformer_block_forward(scratch_.x, qweights_.layers[static_cast<std::size_t>(layer)],
-                                      config_, layer, pos, cache_, scratch_, scratch_.ffn_out);
+                                      config_, layer, pos, cache, scratch_, scratch_.ffn_out);
         } else if (kind_ == ModelWeightKind::Int4) {
             transformer_block_forward(scratch_.x, q4weights_.layers[static_cast<std::size_t>(layer)],
-                                      config_, layer, pos, cache_, scratch_, scratch_.ffn_out);
+                                      config_, layer, pos, cache, scratch_, scratch_.ffn_out);
         } else {
             transformer_block_forward(scratch_.x, weights_.layers[static_cast<std::size_t>(layer)],
-                                      config_, layer, pos, cache_, scratch_, scratch_.ffn_out);
+                                      config_, layer, pos, cache, scratch_, scratch_.ffn_out);
         }
         scratch_.x.copy_from(scratch_.ffn_out);
     }
@@ -877,8 +1159,193 @@ Tensor LlamaModel::forward_token(index_t token_id, index_t pos) {
         linear(scratch_.x_norm, weights_.lm_head, scratch_.logits);
     }
     softcap_inplace(scratch_.logits, config_.final_logit_softcap);
-    cache_.commit(pos);
+    cache.commit(pos);
     return scratch_.logits.clone();
+}
+
+Tensor LlamaModel::forward_tokens(const std::vector<index_t>& tokens, index_t start_pos) {
+    return forward_tokens(cache_, tokens, start_pos);
+}
+
+Tensor LlamaModel::forward_tokens(KVCache& cache, const std::vector<index_t>& tokens,
+                                  index_t start_pos) {
+    if (tokens.empty()) {
+        throw ValueError("forward_tokens requires non-empty tokens");
+    }
+    const index_t T = static_cast<index_t>(tokens.size());
+    ensure_cache_ready(cache, start_pos);
+    if (start_pos + T > config_.context_len) {
+        throw ValueError("forward_tokens exceeds context_len");
+    }
+    for (index_t tok : tokens) {
+        if (tok < 0 || tok >= config_.vocab_size) {
+            throw IndexError("token id out of range");
+        }
+    }
+
+    // T==1: reuse decode path (same math, smaller code path).
+    if (T == 1) {
+        return forward_token(cache, tokens[0], start_pos);
+    }
+
+    batch_scratch_.ensure(config_, T);
+    Tensor x = batch_scratch_.x.slice(0, 0, T);
+    Tensor ffn = batch_scratch_.ffn_out.slice(0, 0, T);
+
+    // Embeddings
+    if (kind_ == ModelWeightKind::Int8 && qweights_.emb_quantized) {
+        for (index_t t = 0; t < T; ++t) {
+            Tensor row = x.slice(0, t, t + 1).view({config_.dim});
+            embedding_lookup_i8(qweights_.tok_embeddings_q, tokens[static_cast<std::size_t>(t)], row);
+        }
+    } else {
+        const Tensor& emb = (kind_ == ModelWeightKind::Int8) ? qweights_.tok_embeddings
+                          : (kind_ == ModelWeightKind::Int4) ? q4weights_.tok_embeddings
+                                                             : weights_.tok_embeddings;
+        Tensor embedded = embedding_lookup(emb, tokens);
+        x.copy_from(embedded);
+    }
+    if (config_.embed_scale != 1.0f && config_.embed_scale > 0.0f) {
+        mul_scalar(x, config_.embed_scale, x);
+    }
+
+    for (index_t layer = 0; layer < config_.n_layers; ++layer) {
+        if (kind_ == ModelWeightKind::Int8) {
+            transformer_block_prefill(x, qweights_.layers[static_cast<std::size_t>(layer)], config_,
+                                      layer, start_pos, cache, batch_scratch_, ffn);
+        } else if (kind_ == ModelWeightKind::Int4) {
+            transformer_block_prefill(x, q4weights_.layers[static_cast<std::size_t>(layer)], config_,
+                                      layer, start_pos, cache, batch_scratch_, ffn);
+        } else {
+            transformer_block_prefill(x, weights_.layers[static_cast<std::size_t>(layer)], config_,
+                                      layer, start_pos, cache, batch_scratch_, ffn);
+        }
+        x.copy_from(ffn);
+    }
+
+    // Final norm + lm_head only on last token (generate needs next-token logits).
+    Tensor last_x = x.slice(0, T - 1, T).view({config_.dim});
+    const Tensor& final_norm = (kind_ == ModelWeightKind::Int8) ? qweights_.final_norm
+                             : (kind_ == ModelWeightKind::Int4) ? q4weights_.final_norm
+                                                                : weights_.final_norm;
+    rmsnorm(last_x, final_norm, scratch_.x_norm, config_.norm_eps, config_.rms_norm_style);
+    if (kind_ == ModelWeightKind::Int8) {
+        linear(scratch_.x_norm, qweights_.lm_head, scratch_.logits);
+    } else if (kind_ == ModelWeightKind::Int4) {
+        linear(scratch_.x_norm, q4weights_.lm_head, scratch_.logits);
+    } else {
+        linear(scratch_.x_norm, weights_.lm_head, scratch_.logits);
+    }
+    softcap_inplace(scratch_.logits, config_.final_logit_softcap);
+    cache.commit_range(start_pos, T);
+    return scratch_.logits.clone();
+}
+
+Tensor LlamaModel::forward_decode_batch(std::vector<KVCache*>& caches,
+                                        const std::vector<index_t>& seq_ids,
+                                        const std::vector<index_t>& tokens) {
+    if (seq_ids.size() != tokens.size()) {
+        throw ValueError("forward_decode_batch seq_ids/tokens size mismatch");
+    }
+    const index_t B = static_cast<index_t>(tokens.size());
+    if (B == 0) {
+        throw ValueError("forward_decode_batch requires non-empty batch");
+    }
+    if (static_cast<index_t>(caches.size()) == 0) {
+        throw ValueError("forward_decode_batch requires caches");
+    }
+
+    // Validate and collect positions. Reject duplicate seq_ids up front: the
+    // snapshotted position of a repeated sequence would go stale after the first
+    // decode commits, throwing mid-batch with the session partially advanced.
+    std::vector<index_t> positions(static_cast<std::size_t>(B));
+    std::vector<bool> seen(caches.size(), false);
+    for (index_t i = 0; i < B; ++i) {
+        const index_t sid = seq_ids[static_cast<std::size_t>(i)];
+        if (sid < 0 || sid >= static_cast<index_t>(caches.size()) || caches[static_cast<std::size_t>(sid)] == nullptr) {
+            throw IndexError("forward_decode_batch invalid seq_id");
+        }
+        if (seen[static_cast<std::size_t>(sid)]) {
+            throw ValueError("forward_decode_batch duplicate seq_id");
+        }
+        seen[static_cast<std::size_t>(sid)] = true;
+        KVCache& c = *caches[static_cast<std::size_t>(sid)];
+        positions[static_cast<std::size_t>(i)] = c.seq_len();
+        ensure_cache_ready(c, c.seq_len());
+        const index_t tok = tokens[static_cast<std::size_t>(i)];
+        if (tok < 0 || tok >= config_.vocab_size) {
+            throw IndexError("token id out of range");
+        }
+    }
+
+    // Independent decode steps (correct multi-seq). Batch GEMMs across sequences would
+    // require packing different KV lengths; server path still benefits from fused prefill.
+    batch_scratch_.ensure_logits(config_, B);
+    Tensor all_logits = batch_scratch_.logits.slice(0, 0, B);
+    for (index_t i = 0; i < B; ++i) {
+        const index_t sid = seq_ids[static_cast<std::size_t>(i)];
+        KVCache& c = *caches[static_cast<std::size_t>(sid)];
+        Tensor logits =
+            forward_token(c, tokens[static_cast<std::size_t>(i)], positions[static_cast<std::size_t>(i)]);
+        Tensor row = all_logits.slice(0, i, i + 1).view({config_.vocab_size});
+        row.copy_from(logits);
+    }
+    return all_logits.clone();
+}
+
+MultiSeqSession::MultiSeqSession(LlamaModel& model, index_t n_seqs) : model_(&model) {
+    if (n_seqs <= 0) {
+        throw ValueError("MultiSeqSession n_seqs must be positive");
+    }
+    caches_.reserve(static_cast<std::size_t>(n_seqs));
+    for (index_t i = 0; i < n_seqs; ++i) {
+        caches_.emplace_back(model.config(), model.config().context_len);
+    }
+}
+
+void MultiSeqSession::validate_seq(index_t seq_id) const {
+    if (seq_id < 0 || seq_id >= static_cast<index_t>(caches_.size())) {
+        throw IndexError("MultiSeqSession seq_id out of range");
+    }
+}
+
+KVCache& MultiSeqSession::cache(index_t seq_id) {
+    validate_seq(seq_id);
+    return caches_[static_cast<std::size_t>(seq_id)];
+}
+
+const KVCache& MultiSeqSession::cache(index_t seq_id) const {
+    validate_seq(seq_id);
+    return caches_[static_cast<std::size_t>(seq_id)];
+}
+
+void MultiSeqSession::reset(index_t seq_id) {
+    validate_seq(seq_id);
+    caches_[static_cast<std::size_t>(seq_id)].reset();
+}
+
+void MultiSeqSession::reset_all() {
+    for (auto& c : caches_) {
+        c.reset();
+    }
+}
+
+Tensor MultiSeqSession::prefill(index_t seq_id, const std::vector<index_t>& tokens, bool reset) {
+    validate_seq(seq_id);
+    KVCache& c = caches_[static_cast<std::size_t>(seq_id)];
+    if (reset) {
+        c.reset();
+    }
+    return model_->forward_tokens(c, tokens, c.seq_len());
+}
+
+Tensor MultiSeqSession::decode_batch(const std::vector<index_t>& seq_ids,
+                                     const std::vector<index_t>& tokens) {
+    std::vector<KVCache*> ptrs(caches_.size());
+    for (std::size_t i = 0; i < caches_.size(); ++i) {
+        ptrs[i] = &caches_[i];
+    }
+    return model_->forward_decode_batch(ptrs, seq_ids, tokens);
 }
 
 }  // namespace nanollm

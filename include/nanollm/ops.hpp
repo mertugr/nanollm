@@ -41,6 +41,11 @@ void compute_rope_inv_freq(f32* inv_freq,
                            index_t seq_len,
                            f32* attention_factor_out);
 
+// True when compute_rope_inv_freq output varies with seq_len, so batched RoPE
+// over a position range must be applied row-by-row (seq_len = pos + 1) to match
+// the per-token decode path.
+bool rope_inv_freq_depends_on_seq_len(const RopeScaling& scaling);
+
 // RoPE on last dimension (must be even).
 // Interleaved: Meta/llama2.c pairs (i,i+1).
 // Half: HF rotate_half pairs (i, i+d/2).
@@ -77,6 +82,27 @@ Tensor mul(const Tensor& a, const Tensor& b);
 
 void mul_scalar(const Tensor& x, f32 scale, Tensor& out);
 Tensor mul_scalar(const Tensor& x, f32 scale);
+
+// Fused causal GQA attention for prefill / multi-token decode.
+// q: [Tq, n_heads, head_dim], k/v: [Tk, n_kv_heads, head_dim] (contiguous).
+// out: [Tq, n_heads, head_dim].
+// Query row t (absolute position q_pos0 + t) attends to keys with absolute
+// positions in [kv_pos0, kv_pos0 + Tk), subject to causal (and optional sliding) mask.
+// softcap <= 0 disables logit softcapping.
+void fused_attention_causal(const Tensor& q,
+                            const Tensor& k,
+                            const Tensor& v,
+                            Tensor& out,
+                            f32 scale,
+                            index_t q_pos0,
+                            index_t kv_pos0,
+                            index_t sliding_window = 0,
+                            f32 softcap = 0.0f);
+
+// Horizontal sum of squares / max / sum helpers used by NEON paths (also scalar fallback).
+f32 hsum_sq(const f32* x, index_t n);
+f32 hmax(const f32* x, index_t n);
+f32 hsum(const f32* x, index_t n);
 
 f32 max_abs_diff(const Tensor& a, const Tensor& b);
 f32 frobenius_diff(const Tensor& a, const Tensor& b);

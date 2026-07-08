@@ -440,3 +440,73 @@ NANOLLM_TEST(ops_matmul_thread_env_smoke) {
     EXPECT_TRUE(max_abs_diff(y1, y2) < 1e-4f);
     setenv("NANOLLM_NUM_THREADS", "1", 1);
 }
+
+NANOLLM_TEST(ops_fused_attention_causal_matches_manual) {
+    // Tq=Tk=3, n_heads=2, n_kv=1, head_dim=4 — GQA
+    const index_t T = 3, nh = 2, nkv = 1, hd = 4;
+    std::vector<f32> qv(static_cast<std::size_t>(T * nh * hd));
+    std::vector<f32> kv(static_cast<std::size_t>(T * nkv * hd));
+    std::vector<f32> vv(static_cast<std::size_t>(T * nkv * hd));
+    for (std::size_t i = 0; i < qv.size(); ++i) qv[i] = 0.01f * static_cast<f32>(i + 1);
+    for (std::size_t i = 0; i < kv.size(); ++i) {
+        kv[i] = 0.02f * static_cast<f32>(i + 1);
+        vv[i] = 0.03f * static_cast<f32>(i + 1);
+    }
+    Tensor q = Tensor::from_vector({T, nh, hd}, qv);
+    Tensor k = Tensor::from_vector({T, nkv, hd}, kv);
+    Tensor v = Tensor::from_vector({T, nkv, hd}, vv);
+    Tensor out;
+    const f32 scale = 1.0f / std::sqrt(static_cast<f32>(hd));
+    fused_attention_causal(q, k, v, out, scale, /*q_pos0=*/0, /*kv_pos0=*/0);
+
+    // Manual reference for query t=2, head 0
+    std::vector<f32> scores(static_cast<std::size_t>(T));
+    f32 max_s = -1e30f;
+    for (index_t t = 0; t < T; ++t) {
+        f32 dot = 0.0f;
+        for (index_t d = 0; d < hd; ++d) {
+            dot += q.at({2, 0, d}) * k.at({t, 0, d});
+        }
+        scores[static_cast<std::size_t>(t)] = dot * scale;
+        max_s = std::max(max_s, scores[static_cast<std::size_t>(t)]);
+    }
+    f32 sum = 0.0f;
+    for (index_t t = 0; t < T; ++t) {
+        scores[static_cast<std::size_t>(t)] = std::exp(scores[static_cast<std::size_t>(t)] - max_s);
+        sum += scores[static_cast<std::size_t>(t)];
+    }
+    std::vector<f32> ref(static_cast<std::size_t>(hd), 0.0f);
+    for (index_t t = 0; t < T; ++t) {
+        const f32 p = scores[static_cast<std::size_t>(t)] / sum;
+        for (index_t d = 0; d < hd; ++d) {
+            ref[static_cast<std::size_t>(d)] += p * v.at({t, 0, d});
+        }
+    }
+    for (index_t d = 0; d < hd; ++d) {
+        EXPECT_NEAR(out.at({2, 0, d}), ref[static_cast<std::size_t>(d)], 1e-5f);
+    }
+    // Causal: query 0 only attends to key 0 — recompute quickly
+    {
+        f32 s0 = 0.0f;
+        for (index_t d = 0; d < hd; ++d) s0 += q.at({0, 1, d}) * k.at({0, 0, d});
+        s0 *= scale;
+        // softmax of single score is 1
+        for (index_t d = 0; d < hd; ++d) {
+            EXPECT_NEAR(out.at({0, 1, d}), v.at({0, 0, d}), 1e-5f);
+        }
+        (void)s0;
+    }
+}
+
+NANOLLM_TEST(ops_hsum_helpers_match_scalar) {
+    std::vector<f32> vals = {1.0f, -2.0f, 3.5f, 0.25f, -0.5f, 4.0f, 1.5f, -1.0f, 2.0f};
+    f32 ref_sq = 0.0f, ref_sum = 0.0f, ref_max = vals[0];
+    for (f32 v : vals) {
+        ref_sq += v * v;
+        ref_sum += v;
+        ref_max = std::max(ref_max, v);
+    }
+    EXPECT_NEAR(hsum_sq(vals.data(), static_cast<index_t>(vals.size())), ref_sq, 1e-5f);
+    EXPECT_NEAR(hsum(vals.data(), static_cast<index_t>(vals.size())), ref_sum, 1e-5f);
+    EXPECT_NEAR(hmax(vals.data(), static_cast<index_t>(vals.size())), ref_max, 0.0f);
+}

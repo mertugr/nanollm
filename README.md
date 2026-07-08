@@ -11,6 +11,7 @@ No external ML or math libraries at runtime — tensors, ops, attention, KV cach
 - Phase 3: small real checkpoints (default: Karpathy `stories15M`), SentencePiece `▁` + score BPE, export tools
 - Phase 3.1: strong Hugging Face export/parity path, chat families, multi-stop tokens, `encode`/`dump-logits`
 - Phase 4 **complete** (+ follow-ons): int8/int4 (+ optional emb quant), NEON GEMV, multi-thread f32 matmul, Qwen2/Mistral/Phi3/Gemma2/Mixtral export, RoPE default/linear/dynamic/YaRN/LongRoPE, interactive chat, CI
+- **NEON ops + batch prefill**: f32 GEMM / RoPE / RMSNorm / softmax NEON paths; fused causal GQA attention; multi-token `forward_tokens` prefill; `MultiSeqSession` for multi-sequence serving
 
 ## Int8 quantized weights (Phase 4)
 
@@ -24,7 +25,7 @@ Token embeddings and RMSNorm weights remain **f32** for accuracy. Activations st
 ./build/nanollm quantize --model-in model.nanollm --model-out model.int8.nanollm --bits 8
 ./build/nanollm quantize --model-in model.nanollm --model-out model.int4.nanollm --bits 4 --group-size 32
 ./build/nanollm quantize --model-in model.nanollm --model-out model.int8e.nanollm --bits 8 --quantize-embeddings
-# optional: NANOLLM_NUM_THREADS=4 for multi-thread f32 matmul
+# optional: NANOLLM_NUM_THREADS=4 for multi-thread f32 matmul (NEON f32 GEMM on ARM)
 
 # run (same CLI as f32)
 ./build/nanollm generate --model model.int4.nanollm --tokenizer model.nllmtok \
@@ -128,6 +129,26 @@ Notes:
 - The model/tokenizer load once for the REPL session (not per turn).
 - History is **textual** (re-encoded each turn); KV is reset every generate. Context can grow with turns.
 - For **exact** HF jinja templates, still prefer `tools/hf_render_chat.py`.
+
+## Batch prefill, fused attention, multi-seq
+
+Prompt processing uses **multi-token batch prefill** (`LlamaModel::forward_tokens`) with **fused causal GQA attention** instead of stepping one token at a time. Linear layers run as GEMMs over the full prompt; attention materializes QKᵀ/softmax/PV once per head over the prompt span.
+
+| Path | API |
+|------|-----|
+| Single-seq batch prefill | `model.forward_tokens(tokens, start_pos)` |
+| External-cache prefill (servers) | `model.forward_tokens(cache, tokens, start_pos)` |
+| Multi-seq session | `MultiSeqSession session(model, n_seqs)` → `prefill` / `decode_batch` |
+
+NEON (ARM) accelerates **f32 GEMM**, **RMSNorm**, **softmax** (max + normalize), **RoPE** (half + interleaved), and attention dots/axpy — extending the existing int4/int8 GEMV NEON paths. x86 uses AVX2 for f32 GEMM where available.
+
+```cpp
+// multi-sequence serving sketch
+MultiSeqSession session(model, /*n_seqs=*/8);
+session.prefill(0, prompt_ids_a);
+session.prefill(1, prompt_ids_b);
+auto logits = session.decode_batch({0, 1}, {next_a, next_b});  // [2, vocab]
+```
 
 ## Speculative decoding
 

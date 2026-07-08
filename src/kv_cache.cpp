@@ -75,6 +75,44 @@ void KVCache::write(index_t layer, index_t pos, const Tensor& k_token, const Ten
                 static_cast<std::size_t>(row_elems) * sizeof(f32));
 }
 
+void KVCache::write_range(index_t layer, index_t pos_start, const Tensor& k_tokens,
+                          const Tensor& v_tokens) {
+    validate_layer(layer);
+    if (pos_start != seq_len_) {
+        throw ValueError("KVCache::write_range requires pos_start == seq_len (got pos_start=" +
+                         std::to_string(pos_start) + ", seq_len=" + std::to_string(seq_len_) + ")");
+    }
+    if (k_tokens.ndim() != 3 || v_tokens.ndim() != 3) {
+        throw ShapeError("write_range k/v must be rank-3 [T, n_kv_heads, head_dim]");
+    }
+    const index_t T = k_tokens.size(0);
+    const index_t head_dim = config_.head_dim();
+    if (k_tokens.size(1) != config_.n_kv_heads || k_tokens.size(2) != head_dim ||
+        v_tokens.size(0) != T || v_tokens.size(1) != config_.n_kv_heads ||
+        v_tokens.size(2) != head_dim) {
+        throw ShapeError("write_range k/v shape must be [T, n_kv_heads, head_dim]");
+    }
+    if (!k_tokens.is_contiguous() || !v_tokens.is_contiguous()) {
+        throw ValueError("write_range k/v must be contiguous");
+    }
+    if (T < 0) {
+        throw ValueError("write_range T must be non-negative");
+    }
+    if (T == 0) {
+        return;
+    }
+    if (pos_start + T > max_seq_len_) {
+        throw IndexError("write_range exceeds max_seq_len");
+    }
+
+    const index_t row_elems = config_.n_kv_heads * head_dim;
+    const index_t offset = pos_start * row_elems;
+    const std::size_t nbytes =
+        static_cast<std::size_t>(T * row_elems) * sizeof(f32);
+    std::memcpy(k_[static_cast<std::size_t>(layer)].data() + offset, k_tokens.data(), nbytes);
+    std::memcpy(v_[static_cast<std::size_t>(layer)].data() + offset, v_tokens.data(), nbytes);
+}
+
 Tensor KVCache::k_upto(index_t layer, index_t pos) const {
     validate_layer(layer);
     validate_pos(pos);
@@ -87,6 +125,22 @@ Tensor KVCache::v_upto(index_t layer, index_t pos) const {
     return v_[static_cast<std::size_t>(layer)].slice(0, 0, pos + 1);
 }
 
+Tensor KVCache::k_slice(index_t layer, index_t start, index_t end) const {
+    validate_layer(layer);
+    if (start < 0 || end < start || end > max_seq_len_) {
+        throw IndexError("KVCache::k_slice range out of bounds");
+    }
+    return k_[static_cast<std::size_t>(layer)].slice(0, start, end);
+}
+
+Tensor KVCache::v_slice(index_t layer, index_t start, index_t end) const {
+    validate_layer(layer);
+    if (start < 0 || end < start || end > max_seq_len_) {
+        throw IndexError("KVCache::v_slice range out of bounds");
+    }
+    return v_[static_cast<std::size_t>(layer)].slice(0, start, end);
+}
+
 void KVCache::commit(index_t pos) {
     validate_pos(pos);
     if (pos != seq_len_) {
@@ -94,6 +148,23 @@ void KVCache::commit(index_t pos) {
                          ", seq_len=" + std::to_string(seq_len_) + ")");
     }
     ++seq_len_;
+}
+
+void KVCache::commit_range(index_t pos_start, index_t count) {
+    if (count < 0) {
+        throw ValueError("KVCache::commit_range count must be non-negative");
+    }
+    if (pos_start != seq_len_) {
+        throw ValueError("KVCache::commit_range requires pos_start == seq_len (got pos_start=" +
+                         std::to_string(pos_start) + ", seq_len=" + std::to_string(seq_len_) + ")");
+    }
+    if (count == 0) {
+        return;
+    }
+    if (pos_start + count > max_seq_len_) {
+        throw IndexError("KVCache::commit_range exceeds max_seq_len");
+    }
+    seq_len_ = pos_start + count;
 }
 
 void KVCache::rewind(index_t new_seq_len) {
