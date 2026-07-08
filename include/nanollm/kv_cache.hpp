@@ -31,13 +31,26 @@ public:
     // k_token/v_token shape: [n_kv_heads, head_dim], contiguous.
     void write(index_t layer, index_t pos, const Tensor& k_token, const Tensor& v_token);
 
+    // Write T consecutive positions starting at pos_start.
+    // k_tokens/v_tokens shape: [T, n_kv_heads, head_dim], contiguous.
+    // Requires pos_start == seq_len() (append-only, matching single-token write rules).
+    void write_range(index_t layer, index_t pos_start, const Tensor& k_tokens, const Tensor& v_tokens);
+
     // View of committed prefix plus the in-flight position when pos == seq_len_.
     // Returns shape [pos + 1, n_kv_heads, head_dim].
     Tensor k_upto(index_t layer, index_t pos) const;
     Tensor v_upto(index_t layer, index_t pos) const;
 
+    // View of positions [start, end) (end exclusive). Shape [end-start, n_kv_heads, head_dim].
+    Tensor k_slice(index_t layer, index_t start, index_t end) const;
+    Tensor v_slice(index_t layer, index_t start, index_t end) const;
+
     // Commit a finished decode step: requires pos == seq_len().
     void commit(index_t pos);
+
+    // Commit T positions starting at pos_start (batch prefill).
+    // Requires pos_start == seq_len(); sets seq_len = pos_start + count.
+    void commit_range(index_t pos_start, index_t count);
 
     // Truncate committed length (speculative decoding reject path).
     // Requires 0 <= new_seq_len <= seq_len(). Does not zero storage.

@@ -280,3 +280,76 @@ NANOLLM_TEST(model_qkv_bias_changes_logits_vs_zero_bias) {
     // Same W matrices, different bias application → logits should differ.
     EXPECT_TRUE(max_abs_diff(a, b) > 1e-4f);
 }
+
+NANOLLM_TEST(model_batch_prefill_matches_token_loop) {
+    ModelConfig cfg = tiny_config(2);
+    cfg.context_len = 16;
+    auto batch = LlamaModel::with_synthetic_weights(cfg, 42);
+    auto loop = LlamaModel::with_synthetic_weights(cfg, 42);
+
+    const std::vector<index_t> tokens = {1, 3, 5, 7, 2, 4};
+    Tensor y_batch = batch.forward_tokens(tokens, 0);
+
+    Tensor y_loop;
+    for (index_t i = 0; i < static_cast<index_t>(tokens.size()); ++i) {
+        y_loop = loop.forward_token(tokens[static_cast<std::size_t>(i)], i);
+    }
+    EXPECT_TRUE(batch.cache().seq_len() == static_cast<index_t>(tokens.size()));
+    EXPECT_TRUE(loop.cache().seq_len() == static_cast<index_t>(tokens.size()));
+    EXPECT_NEAR(max_abs_diff(y_batch, y_loop), 0.0f, 2e-4f);
+
+    // Decode one more token after batch prefill must match sequential path.
+    Tensor nb = batch.forward_token(9, batch.cache().seq_len());
+    Tensor nl = loop.forward_token(9, loop.cache().seq_len());
+    EXPECT_NEAR(max_abs_diff(nb, nl), 0.0f, 2e-4f);
+}
+
+NANOLLM_TEST(model_batch_prefill_int8_matches_token_loop) {
+    ModelConfig cfg = tiny_config(1);
+    cfg.context_len = 12;
+    auto batch = LlamaModel::with_synthetic_int8_weights(cfg, 99);
+    auto loop = LlamaModel::with_synthetic_int8_weights(cfg, 99);
+    const std::vector<index_t> tokens = {0, 2, 4, 6};
+    Tensor yb = batch.forward_tokens(tokens, 0);
+    Tensor yl;
+    for (index_t i = 0; i < 4; ++i) {
+        yl = loop.forward_token(tokens[static_cast<std::size_t>(i)], i);
+    }
+    EXPECT_NEAR(max_abs_diff(yb, yl), 0.0f, 2e-4f);
+}
+
+NANOLLM_TEST(model_multi_seq_session_independent_caches) {
+    ModelConfig cfg = tiny_config(1);
+    cfg.context_len = 16;
+    auto model = LlamaModel::with_synthetic_weights(cfg, 7);
+    MultiSeqSession session(model, /*n_seqs=*/3);
+
+    Tensor a = session.prefill(0, {1, 2, 3});
+    Tensor b = session.prefill(1, {4, 5});
+    EXPECT_TRUE(session.cache(0).seq_len() == 3);
+    EXPECT_TRUE(session.cache(1).seq_len() == 2);
+    EXPECT_TRUE(session.cache(2).seq_len() == 0);
+    EXPECT_TRUE(max_abs_diff(a, b) > 0.0f);
+
+    // Decode batch on seq 0 and 1
+    Tensor logits = session.decode_batch({0, 1}, {6, 7});
+    EXPECT_TRUE(logits.shape() == Shape({2, cfg.vocab_size}));
+    EXPECT_TRUE(session.cache(0).seq_len() == 4);
+    EXPECT_TRUE(session.cache(1).seq_len() == 3);
+
+    // Reset one sequence only
+    session.reset(0);
+    EXPECT_TRUE(session.cache(0).seq_len() == 0);
+    EXPECT_TRUE(session.cache(1).seq_len() == 3);
+}
+
+NANOLLM_TEST(model_append_prefill_batch) {
+    ModelConfig cfg = tiny_config(1);
+    cfg.context_len = 16;
+    auto m = LlamaModel::with_synthetic_weights(cfg, 55);
+    m.forward_tokens({1, 2}, 0);
+    EXPECT_TRUE(m.cache().seq_len() == 2);
+    Tensor y = m.forward_tokens({3, 4, 5}, /*start_pos=*/2);
+    EXPECT_TRUE(m.cache().seq_len() == 5);
+    EXPECT_TRUE(y.shape() == Shape({cfg.vocab_size}));
+}

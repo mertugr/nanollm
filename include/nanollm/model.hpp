@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace nanollm {
 
@@ -27,6 +28,26 @@ struct ForwardScratch {
     Tensor logits;
 
     static ForwardScratch make(const ModelConfig& config);
+};
+
+// Growable scratch for batch prefill / multi-seq decode (T or B rows).
+struct BatchScratch {
+    index_t capacity = 0;
+    Tensor x;          // [T, dim]
+    Tensor x_norm;     // [T, dim]
+    Tensor q;          // [T, n_heads * head_dim]
+    Tensor k;          // [T, n_kv_heads * head_dim]
+    Tensor v;          // [T, n_kv_heads * head_dim]
+    Tensor attn_heads; // [T, n_heads * head_dim]
+    Tensor attn_vec;   // [T, dim]
+    Tensor attn_out;   // [T, dim]
+    Tensor gate;       // [T, ffn_dim]
+    Tensor up;         // [T, ffn_dim]
+    Tensor hidden;     // [T, ffn_dim]
+    Tensor ffn_out;    // [T, dim]
+    Tensor logits;     // [T, vocab]
+
+    void ensure(const ModelConfig& config, index_t rows);
 };
 
 void attention_decode(const Tensor& x, const TransformerLayerWeights& weights, const ModelConfig& config,
@@ -83,8 +104,29 @@ public:
     Tensor forward_token(index_t token_id, index_t pos);
     Tensor forward_layer(index_t layer, const Tensor& x, index_t pos);
 
+    // Batch prefill: process tokens[0..T) at positions [start_pos, start_pos+T) with
+    // fused causal attention (O(T^2) once per layer, not T sequential decode steps).
+    // Requires start_pos == cache.seq_len(). Returns last-token logits [vocab].
+    Tensor forward_tokens(const std::vector<index_t>& tokens, index_t start_pos = 0);
+
+    // Same as forward_tokens but writes into an external KV cache (multi-seq servers).
+    Tensor forward_tokens(KVCache& cache, const std::vector<index_t>& tokens, index_t start_pos);
+
+    // Single-token decode into an external cache (multi-seq servers).
+    Tensor forward_token(KVCache& cache, index_t token_id, index_t pos);
+
+    // Multi-seq decode step: one new token per active sequence.
+    // seq_ids[i] selects which sequence; tokens[i] is the new token id; each sequence's
+    // cache.seq_len() is the position. Returns logits [B, vocab].
+    Tensor forward_decode_batch(std::vector<KVCache*>& caches,
+                                const std::vector<index_t>& seq_ids,
+                                const std::vector<index_t>& tokens);
+
+    BatchScratch& batch_scratch() { return batch_scratch_; }
+
 private:
     void ensure_cache_ready(index_t pos);
+    void ensure_cache_ready(const KVCache& cache, index_t pos);
 
     ModelConfig config_;
     ModelWeightKind kind_ = ModelWeightKind::F32;
@@ -93,6 +135,31 @@ private:
     Quant4ModelWeights q4weights_;
     KVCache cache_;
     ForwardScratch scratch_;
+    BatchScratch batch_scratch_;
+};
+
+// Multi-sequence serving helper: shared weights, independent KV caches per sequence.
+class MultiSeqSession {
+public:
+    MultiSeqSession(LlamaModel& model, index_t n_seqs);
+
+    index_t n_seqs() const { return static_cast<index_t>(caches_.size()); }
+    KVCache& cache(index_t seq_id);
+    const KVCache& cache(index_t seq_id) const;
+    void reset(index_t seq_id);
+    void reset_all();
+
+    // Batch-prefill one sequence (fused attention). Returns last-token logits [vocab].
+    Tensor prefill(index_t seq_id, const std::vector<index_t>& tokens, bool reset = true);
+
+    // Decode one new token for each listed sequence. Returns [B, vocab] logits.
+    Tensor decode_batch(const std::vector<index_t>& seq_ids, const std::vector<index_t>& tokens);
+
+private:
+    void validate_seq(index_t seq_id) const;
+
+    LlamaModel* model_ = nullptr;
+    std::vector<KVCache> caches_;
 };
 
 }  // namespace nanollm

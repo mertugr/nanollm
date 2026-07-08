@@ -84,16 +84,12 @@ Tensor prefill_prompt_tokens(LlamaModel& model, const std::vector<index_t>& prom
     const index_t n = static_cast<index_t>(prompt_tokens.size());
 
     if (reset_cache) {
-        // Full prefill: prompt_tokens are positions [0, n).
+        // Full prefill via fused batch path (forward_tokens).
         if (n > context_len) {
             throw ValueError("prompt exceeds context_len");
         }
         model.reset_cache();
-        Tensor last_logits;
-        for (index_t pos = 0; pos < n; ++pos) {
-            last_logits = model.forward_token(prompt_tokens[static_cast<std::size_t>(pos)], pos);
-        }
-        return last_logits;
+        return model.forward_tokens(prompt_tokens, /*start_pos=*/0);
     }
 
     // Append-only: prompt_tokens are *new* tokens starting at current seq_len.
@@ -101,12 +97,7 @@ Tensor prefill_prompt_tokens(LlamaModel& model, const std::vector<index_t>& prom
     if (pos0 + n > context_len) {
         throw ValueError("append prefill exceeds context_len");
     }
-    Tensor last_logits;
-    for (index_t i = 0; i < n; ++i) {
-        last_logits =
-            model.forward_token(prompt_tokens[static_cast<std::size_t>(i)], pos0 + i);
-    }
-    return last_logits;
+    return model.forward_tokens(prompt_tokens, pos0);
 }
 
 GenerateResult generate_tokens(LlamaModel& model,
@@ -183,13 +174,8 @@ GenerateResult generate_tokens_speculative(LlamaModel& target,
     result.token_ids = prompt_tokens;
     result.prompt_tokens = static_cast<index_t>(prompt_tokens.size());
 
-    Tensor target_logits;
-    Tensor draft_logits;
-    for (index_t pos = 0; pos < result.prompt_tokens; ++pos) {
-        const index_t tok = prompt_tokens[static_cast<std::size_t>(pos)];
-        target_logits = target.forward_token(tok, pos);
-        draft_logits = draft.forward_token(tok, pos);
-    }
+    Tensor target_logits = target.forward_tokens(prompt_tokens, /*start_pos=*/0);
+    Tensor draft_logits = draft.forward_tokens(prompt_tokens, /*start_pos=*/0);
 
     auto resync_draft = [&](index_t base_len, Tensor draft_logits_at_base) {
         // Replay tokens that target has beyond base_len so draft KV/logits match.

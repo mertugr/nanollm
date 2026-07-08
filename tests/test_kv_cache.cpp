@@ -92,3 +92,24 @@ NANOLLM_TEST(kv_cache_rejects_bad_inputs) {
     cache.reset();
     EXPECT_TRUE(cache.seq_len() == 0);
 }
+
+NANOLLM_TEST(kv_cache_write_range_and_commit_range) {
+    const ModelConfig cfg = tiny_config();
+    KVCache cache(cfg, cfg.context_len);
+    const index_t hd = cfg.head_dim();
+    const index_t T = 3;
+    Tensor k = Tensor::empty({T, cfg.n_kv_heads, hd});
+    Tensor v = Tensor::empty({T, cfg.n_kv_heads, hd});
+    k.fill(1.5f);
+    v.fill(2.5f);
+    k.at({1, 0, 0}) = 9.0f;
+    cache.write_range(0, 0, k, v);
+    cache.write_range(1, 0, k, v);
+    auto kup = cache.k_upto(0, 2);
+    EXPECT_TRUE(kup.shape() == Shape({3, cfg.n_kv_heads, hd}));
+    EXPECT_NEAR(kup.at({1, 0, 0}), 9.0f, 0.0f);
+    EXPECT_NEAR(cache.v_slice(0, 1, 2).at({0, 0, 0}), 2.5f, 0.0f);
+    cache.commit_range(0, T);
+    EXPECT_TRUE(cache.seq_len() == T);
+    EXPECT_THROW(cache.write_range(0, 0, k, v));  // pos_start must equal seq_len
+}
