@@ -239,3 +239,33 @@ NANOLLM_TEST(quant4_model_io_roundtrip) {
     EXPECT_TRUE(max_abs_diff(la, lb) < 1e-6f);
     std::filesystem::remove(path);
 }
+
+NANOLLM_TEST(quant_embedding_lookup_i8_matches_dequant_row) {
+    Tensor emb = make_matrix(32, 16, 99);  // vocab x dim
+    QuantMatrix q = quantize_matrix_per_column(emb);
+    for (index_t id : {0, 3, 31}) {
+        Tensor row_q = embedding_lookup_i8(q, id);
+        Tensor full = dequantize_matrix(q);
+        Tensor row_ref = Tensor::empty({16});
+        for (index_t d = 0; d < 16; ++d) row_ref.data()[d] = full.at({id, d});
+        EXPECT_TRUE(max_abs_diff(row_q, row_ref) < 1e-6f);
+    }
+    EXPECT_THROW(embedding_lookup_i8(q, 32));
+    EXPECT_THROW(embedding_lookup_i8(q, -1));
+}
+
+NANOLLM_TEST(quant_model_with_quantized_embeddings_forward) {
+    ModelConfig cfg = tiny_config();
+    cfg.dim = 16;
+    cfg.ffn_dim = 32;
+    cfg.n_heads = 4;
+    cfg.n_kv_heads = 2;
+    cfg.vocab_size = 32;
+    ModelWeights w = make_synthetic_weights(cfg, 5);
+    QuantModelWeights q = quantize_model_weights(w, /*quantize_embeddings=*/true);
+    EXPECT_TRUE(q.emb_quantized);
+    q.validate(cfg);
+    LlamaModel m(cfg, q);
+    Tensor logits = m.forward_token(2, 0);
+    EXPECT_TRUE(logits.numel() == cfg.vocab_size);
+}

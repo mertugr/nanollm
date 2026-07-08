@@ -7,6 +7,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace nanollm {
 
@@ -172,6 +173,7 @@ enum class RopeScalingType : std::uint8_t {
     Linear = 1,   // inv_freq /= factor
     Dynamic = 2,  // NTK-aware dynamic base (seq-length dependent)
     Yarn = 3,     // YaRN NTK-by-parts + attention_factor on cos/sin
+    Longrope = 4, // per-frequency short/long factors (Phi-3 style)
 };
 
 // Parameters for non-default RoPE scaling. Unused fields are ignored for Default.
@@ -187,6 +189,9 @@ struct RopeScaling {
     f32 mscale = 0.0f;          // 0 => unused
     f32 mscale_all_dim = 0.0f;  // 0 => unused
     bool yarn_truncate = true;
+    // LongRoPE: per-frequency factors, length = head_dim/2 (stored only when type=Longrope).
+    std::vector<f32> long_factor;
+    std::vector<f32> short_factor;
 };
 
 // Llama-style model hyperparameters. Populated in later phases when loading weights.

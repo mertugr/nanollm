@@ -574,11 +574,15 @@ Tensor LlamaModel::forward_token(index_t token_id, index_t pos) {
         throw IndexError("token id out of range");
     }
 
-    const Tensor& emb = (kind_ == ModelWeightKind::Int8) ? qweights_.tok_embeddings
-                      : (kind_ == ModelWeightKind::Int4) ? q4weights_.tok_embeddings
-                                                         : weights_.tok_embeddings;
-    const Tensor embedded = embedding_lookup(emb, {token_id});
-    scratch_.x.copy_from(embedded.view({config_.dim}));
+    if (kind_ == ModelWeightKind::Int8 && qweights_.emb_quantized) {
+        embedding_lookup_i8(qweights_.tok_embeddings_q, token_id, scratch_.x);
+    } else {
+        const Tensor& emb = (kind_ == ModelWeightKind::Int8) ? qweights_.tok_embeddings
+                          : (kind_ == ModelWeightKind::Int4) ? q4weights_.tok_embeddings
+                                                             : weights_.tok_embeddings;
+        const Tensor embedded = embedding_lookup(emb, {token_id});
+        scratch_.x.copy_from(embedded.view({config_.dim}));
+    }
 
     for (index_t layer = 0; layer < config_.n_layers; ++layer) {
         if (kind_ == ModelWeightKind::Int8) {
