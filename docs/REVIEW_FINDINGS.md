@@ -81,6 +81,20 @@ Batch fix landed on main (review batch, 2026-07-07). GitHub issues closed with t
 - Full multi-file tokenizer TU split if the file grows again
 - Instrumented `run.c` greedy N-token id parity script in CI
 - Full `\p{L}` Unicode pretok if non-English GPT-2 parity is required
+- BPE merge O(n²) only if tok/s becomes the bottleneck
+- True persistent-KV multi-turn (beyond textual history re-encode)
+
+---
+
+## Residual follow-ons (fixed 2026-07-08)
+
+| ID | Issue | Status | Note |
+|----|-------|--------|------|
+| **R-1** | Interactive chat reloaded model every turn | fixed | Load-once `GenerateSession`; stats quieter in REPL |
+| **R-2** | Interactive had no multi-turn history | fixed | Default accumulate messages; `--no-history` opt-out |
+| **R-3** | Matmul spawn/join per large call | fixed | Process-wide worker pool + `kBlockN` tiling |
+| **R-4** | Tokenizer UTF-8 sign-conversion warnings | fixed | Explicit `unsigned`/`char32_t` casts in `utf8_next` |
+| **R-5** | LongRoPE config validation | fixed earlier | `validate_model_config` + unit test |
 
 ---
 
@@ -91,3 +105,4 @@ Batch fix landed on main (review batch, 2026-07-07). GitHub issues closed with t
 | 2026-07-07 | Initial review findings + L2C analysis. |
 | 2026-07-07 | Validated L2C encode mismatch (Ġ vs space). |
 | 2026-07-07 | **Review batch fix:** all open S/C/M/L2C issues addressed or explicitly deferred; tests green; stories15M encode parity restored. |
+| 2026-07-08 | Residual R-1..R-5: interactive history/load-once, matmul pool, UTF-8 casts, LongRoPE validate tests. |

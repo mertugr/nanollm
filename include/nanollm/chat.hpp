@@ -12,7 +12,7 @@ struct ChatMessage {
 };
 
 // Format chat messages for known families: raw, llama3, tinyllama, chatml.
-// Unknown families throw ValueError.
+// Unknown families throw ValueError. Supports multi-turn history (user/assistant pairs).
 std::string format_chat(const std::string& family, const std::vector<ChatMessage>& messages);
 
 }  // namespace nanollm

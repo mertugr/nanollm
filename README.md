@@ -87,12 +87,19 @@ Models with `default_system` in meta (e.g. Qwen/SmolLM exports) can chat without
 ./build/nanollm chat --model model.nanollm --tokenizer model.nllmtok \
   --meta model.meta.txt --user "Hello" --no-bos --max-tokens 64
 
-# multi-turn REPL (each turn independent generate)
+# multi-turn REPL: model loaded once; history accumulated in the chat template
 ./build/nanollm chat --interactive --model model.nanollm --tokenizer model.nllmtok \
   --meta model.meta.txt --no-bos --max-tokens 64
+
+# optional: independent turns (no history)
+./build/nanollm chat --interactive --no-history --model model.nanollm \
+  --tokenizer model.nllmtok --meta model.meta.txt --no-bos --max-tokens 64
 ```
 
-For **exact** HF jinja templates, still prefer `tools/hf_render_chat.py`.
+Notes:
+- The model/tokenizer load once for the REPL session (not per turn).
+- History is **textual** (re-encoded each turn); KV is reset every generate. Context can grow with turns.
+- For **exact** HF jinja templates, still prefer `tools/hf_render_chat.py`.
 
 ## Build
 
