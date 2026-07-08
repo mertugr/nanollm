@@ -33,6 +33,7 @@ struct ForwardScratch {
 // Growable scratch for batch prefill / multi-seq decode (T or B rows).
 struct BatchScratch {
     index_t capacity = 0;
+    index_t logits_capacity = 0;
     Tensor x;          // [T, dim]
     Tensor x_norm;     // [T, dim]
     Tensor q;          // [T, n_heads * head_dim]
@@ -45,9 +46,11 @@ struct BatchScratch {
     Tensor up;         // [T, ffn_dim]
     Tensor hidden;     // [T, ffn_dim]
     Tensor ffn_out;    // [T, dim]
-    Tensor logits;     // [T, vocab]
+    Tensor logits;     // [B, vocab] — decode_batch only; sized to the (small) batch,
+                       // never to the prefill token count ([T, vocab] would be GBs).
 
     void ensure(const ModelConfig& config, index_t rows);
+    void ensure_logits(const ModelConfig& config, index_t rows);
 };
 
 void attention_decode(const Tensor& x, const TransformerLayerWeights& weights, const ModelConfig& config,

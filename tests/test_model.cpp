@@ -318,6 +318,53 @@ NANOLLM_TEST(model_batch_prefill_int8_matches_token_loop) {
     EXPECT_NEAR(max_abs_diff(yb, yl), 0.0f, 2e-4f);
 }
 
+NANOLLM_TEST(model_batch_prefill_longrope_matches_token_loop) {
+    // LongRoPE selects short vs long factor tables per position (seq_len > orig_max);
+    // batch prefill must match the per-token path across the switch boundary.
+    ModelConfig cfg = tiny_config(2);
+    cfg.context_len = 16;
+    cfg.rope_scaling.type = RopeScalingType::Longrope;
+    cfg.rope_scaling.original_max_position_embeddings = 4;
+    const index_t n_freq = cfg.head_dim() / 2;
+    cfg.rope_scaling.short_factor.assign(static_cast<std::size_t>(n_freq), 1.0f);
+    cfg.rope_scaling.long_factor.assign(static_cast<std::size_t>(n_freq), 2.5f);
+    auto batch = LlamaModel::with_synthetic_weights(cfg, 42);
+    auto loop = LlamaModel::with_synthetic_weights(cfg, 42);
+
+    // Crosses orig_max=4 mid-prompt: positions 0..3 use short factors, 4..7 long.
+    const std::vector<index_t> tokens = {1, 3, 5, 7, 2, 4, 6, 8};
+    Tensor y_batch = batch.forward_tokens(tokens, 0);
+    Tensor y_loop;
+    for (index_t i = 0; i < static_cast<index_t>(tokens.size()); ++i) {
+        y_loop = loop.forward_token(tokens[static_cast<std::size_t>(i)], i);
+    }
+    EXPECT_NEAR(max_abs_diff(y_batch, y_loop), 0.0f, 2e-4f);
+
+    // The cached K geometry is where wrong factor selection shows up (last-token
+    // logits can damp it on tiny models): compare caches directly, every layer.
+    const index_t last = static_cast<index_t>(tokens.size()) - 1;
+    for (index_t layer = 0; layer < cfg.n_layers; ++layer) {
+        EXPECT_NEAR(max_abs_diff(batch.cache().k_upto(layer, last), loop.cache().k_upto(layer, last)),
+                    0.0f, 2e-4f);
+    }
+
+    // Decode after batch prefill must also match.
+    Tensor nb = batch.forward_token(9, batch.cache().seq_len());
+    Tensor nl = loop.forward_token(9, loop.cache().seq_len());
+    EXPECT_NEAR(max_abs_diff(nb, nl), 0.0f, 2e-4f);
+}
+
+NANOLLM_TEST(model_decode_batch_duplicate_seq_id_throws) {
+    ModelConfig cfg = tiny_config(1);
+    cfg.context_len = 16;
+    auto model = LlamaModel::with_synthetic_weights(cfg, 7);
+    MultiSeqSession session(model, /*n_seqs=*/2);
+    session.prefill(0, {1, 2, 3});
+    EXPECT_THROW(session.decode_batch({0, 0}, {5, 6}));
+    // Rejected up front: no token was committed for seq 0.
+    EXPECT_TRUE(session.cache(0).seq_len() == 3);
+}
+
 NANOLLM_TEST(model_multi_seq_session_independent_caches) {
     ModelConfig cfg = tiny_config(1);
     cfg.context_len = 16;

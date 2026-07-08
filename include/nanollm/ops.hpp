@@ -41,6 +41,11 @@ void compute_rope_inv_freq(f32* inv_freq,
                            index_t seq_len,
                            f32* attention_factor_out);
 
+// True when compute_rope_inv_freq output varies with seq_len, so batched RoPE
+// over a position range must be applied row-by-row (seq_len = pos + 1) to match
+// the per-token decode path.
+bool rope_inv_freq_depends_on_seq_len(const RopeScaling& scaling);
+
 // RoPE on last dimension (must be even).
 // Interleaved: Meta/llama2.c pairs (i,i+1).
 // Half: HF rotate_half pairs (i, i+d/2).

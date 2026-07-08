@@ -849,6 +849,13 @@ void compute_rope_inv_freq(f32* inv_freq,
     throw ValueError("unsupported RopeScalingType");
 }
 
+bool rope_inv_freq_depends_on_seq_len(const RopeScaling& scaling) {
+    // Longrope switches short/long factor tables at seq_len > original_max.
+    // Dynamic scales with seq_len above context_len (clamped below it, but kept
+    // here so the batch path can never diverge from per-token decode).
+    return scaling.type == RopeScalingType::Longrope || scaling.type == RopeScalingType::Dynamic;
+}
+
 void rope_inplace(Tensor& x, index_t pos, f32 theta, RopeLayout layout, const RopeScaling& scaling,
                   index_t max_position_embeddings, index_t seq_len) {
     if (x.ndim() < 1 || x.ndim() > 3) {

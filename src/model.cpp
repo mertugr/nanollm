@@ -864,6 +864,17 @@ void BatchScratch::ensure(const ModelConfig& config, index_t rows) {
     up = Tensor::empty({cap, config.ffn_dim});
     hidden = Tensor::empty({cap, config.ffn_dim});
     ffn_out = Tensor::empty({cap, config.dim});
+}
+
+void BatchScratch::ensure_logits(const ModelConfig& config, index_t rows) {
+    if (rows < 0) {
+        throw ValueError("BatchScratch rows must be non-negative");
+    }
+    if (rows == 0 || (logits_capacity >= rows && !logits.empty())) {
+        return;
+    }
+    const index_t cap = std::max(rows, std::max<index_t>(logits_capacity * 2, 8));
+    logits_capacity = cap;
     logits = Tensor::empty({cap, config.vocab_size});
 }
 
@@ -941,9 +952,23 @@ void attention_prefill(const Tensor& x_rows,  // [T, dim]
     Tensor q_view = q.view({T, n_heads, head_dim});
     Tensor k_view = k.view({T, n_kv, head_dim});
     Tensor v_view = v.view({T, n_kv, head_dim});
-    const index_t rope_seq = start_pos + T;
-    rope_inplace(q_view, start_pos, config, rope_seq);
-    rope_inplace(k_view, start_pos, config, rope_seq);
+    if (rope_inv_freq_depends_on_seq_len(config.rope_scaling)) {
+        // Match the per-token decode path exactly: each position selects its
+        // inv_freq table with seq_len = pos + 1 (LongRoPE switches short/long
+        // factors per position; a single table for the whole batch would rotate
+        // early positions with the wrong factors on long prompts).
+        for (index_t t = 0; t < T; ++t) {
+            const index_t pos = start_pos + t;
+            Tensor q_row = q.slice(0, t, t + 1).view({n_heads, head_dim});
+            Tensor k_row = k.slice(0, t, t + 1).view({n_kv, head_dim});
+            rope_inplace(q_row, pos, config, /*seq_len=*/pos + 1);
+            rope_inplace(k_row, pos, config, /*seq_len=*/pos + 1);
+        }
+    } else {
+        const index_t rope_seq = start_pos + T;
+        rope_inplace(q_view, start_pos, config, rope_seq);
+        rope_inplace(k_view, start_pos, config, rope_seq);
+    }
 
     cache.write_range(layer, start_pos, k_view, v_view);
 
@@ -1230,13 +1255,20 @@ Tensor LlamaModel::forward_decode_batch(std::vector<KVCache*>& caches,
         throw ValueError("forward_decode_batch requires caches");
     }
 
-    // Validate and collect positions.
+    // Validate and collect positions. Reject duplicate seq_ids up front: the
+    // snapshotted position of a repeated sequence would go stale after the first
+    // decode commits, throwing mid-batch with the session partially advanced.
     std::vector<index_t> positions(static_cast<std::size_t>(B));
+    std::vector<bool> seen(caches.size(), false);
     for (index_t i = 0; i < B; ++i) {
         const index_t sid = seq_ids[static_cast<std::size_t>(i)];
         if (sid < 0 || sid >= static_cast<index_t>(caches.size()) || caches[static_cast<std::size_t>(sid)] == nullptr) {
             throw IndexError("forward_decode_batch invalid seq_id");
         }
+        if (seen[static_cast<std::size_t>(sid)]) {
+            throw ValueError("forward_decode_batch duplicate seq_id");
+        }
+        seen[static_cast<std::size_t>(sid)] = true;
         KVCache& c = *caches[static_cast<std::size_t>(sid)];
         positions[static_cast<std::size_t>(i)] = c.seq_len();
         ensure_cache_ready(c, c.seq_len());
@@ -1248,7 +1280,7 @@ Tensor LlamaModel::forward_decode_batch(std::vector<KVCache*>& caches,
 
     // Independent decode steps (correct multi-seq). Batch GEMMs across sequences would
     // require packing different KV lengths; server path still benefits from fused prefill.
-    batch_scratch_.ensure(config_, B);
+    batch_scratch_.ensure_logits(config_, B);
     Tensor all_logits = batch_scratch_.logits.slice(0, 0, B);
     for (index_t i = 0; i < B; ++i) {
         const index_t sid = seq_ids[static_cast<std::size_t>(i)];
