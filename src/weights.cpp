@@ -77,6 +77,16 @@ void validate_model_config(const ModelConfig& config) {
         config.unk_token_id < 0 || config.unk_token_id >= config.vocab_size) {
         throw ValueError("special token ids must be within [0, vocab_size)");
     }
+    if (config.rope_scaling.type == RopeScalingType::Longrope) {
+        if (config.rope_scaling.original_max_position_embeddings <= 0) {
+            throw ValueError("LongRoPE requires original_max_position_embeddings > 0");
+        }
+        const index_t n_freq = config.head_dim() / 2;
+        if (static_cast<index_t>(config.rope_scaling.long_factor.size()) != n_freq ||
+            static_cast<index_t>(config.rope_scaling.short_factor.size()) != n_freq) {
+            throw ValueError("LongRoPE long_factor/short_factor must have length head_dim/2");
+        }
+    }
 }
 
 void TransformerLayerWeights::validate(const ModelConfig& config) const {

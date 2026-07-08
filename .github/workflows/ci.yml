@@ -9,11 +9,12 @@ jobs:
   build-and-test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      # v5+ runs on Node 24 (v4 targets Node 20, deprecated on GH runners).
+      - uses: actions/checkout@v5
       - name: Install toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake g++ python3
+          sudo apt-get install -y cmake g++ python3 python3-numpy
       - name: Configure & build
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release

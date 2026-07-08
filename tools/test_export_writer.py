@@ -6,7 +6,6 @@ import tempfile
 from pathlib import Path
 
 import numpy as np
-import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from nanollm_format import NLLM_MAGIC, NTOK_MAGIC, write_model, write_tokenizer, write_meta
@@ -100,18 +99,13 @@ def test_phi3_fused_split() -> None:
     state: dict = {}
     qkv = np.random.randn(q_dim + 2 * kv_dim, dim).astype(np.float32)
     gate_up = np.random.randn(2 * ffn, dim).astype(np.float32)
-    state["model.layers.0.self_attn.qkv_proj.weight"] = torch.from_numpy(qkv)
-    state["model.layers.0.self_attn.o_proj.weight"] = torch.from_numpy(
-        np.random.randn(dim, dim).astype(np.float32)
-    )
-    state["model.layers.0.mlp.gate_up_proj.weight"] = torch.from_numpy(gate_up)
-    state["model.layers.0.mlp.down_proj.weight"] = torch.from_numpy(
-        np.random.randn(dim, ffn).astype(np.float32)
-    )
-    state["model.layers.0.input_layernorm.weight"] = torch.from_numpy(np.ones(dim, np.float32))
-    state["model.layers.0.post_attention_layernorm.weight"] = torch.from_numpy(
-        np.ones(dim, np.float32)
-    )
+    # Numpy-only: CI installs numpy; torch is optional for export tools.
+    state["model.layers.0.self_attn.qkv_proj.weight"] = qkv
+    state["model.layers.0.self_attn.o_proj.weight"] = np.random.randn(dim, dim).astype(np.float32)
+    state["model.layers.0.mlp.gate_up_proj.weight"] = gate_up
+    state["model.layers.0.mlp.down_proj.weight"] = np.random.randn(dim, ffn).astype(np.float32)
+    state["model.layers.0.input_layernorm.weight"] = np.ones(dim, np.float32)
+    state["model.layers.0.post_attention_layernorm.weight"] = np.ones(dim, np.float32)
     layer = _split_phi3_layer_weights(state, 0, dim, q_dim, kv_dim, ffn)
     assert layer["wq"].shape == (dim, q_dim)
     assert layer["wk"].shape == (dim, kv_dim)

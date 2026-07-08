@@ -213,7 +213,7 @@ int cmd_generate(int argc, char** argv) {
 std::string resolve_chat_family(int argc, char** argv, const nanollm::ModelMeta& meta) {
     const std::string override = get_arg(argc, argv, "--chat-family", "");
     if (!override.empty()) return override;
-    if (meta.chat_family == "hf_jinja") return "chatml";  // best effort fallback
+    // Keep hf_jinja as-is so fail-closed policy can still hard-error before any remap.
     return meta.chat_family.empty() ? "chatml" : meta.chat_family;
 }
 
@@ -232,23 +232,25 @@ int cmd_chat(int argc, char** argv) {
     const bool interactive = has_flag(argc, argv, "--interactive") || has_flag(argc, argv, "-i");
     std::string family = resolve_chat_family(argc, argv, meta);
 
-    // Prefer embedded default system so C++ chatml is usable without Python for ChatML models.
-    const bool can_use_embedded =
-        (family == "chatml" || family == "llama3" || family == "tinyllama" || family == "raw") &&
-        (!meta.has_chat_template || !meta.default_system.empty() || allow_approx);
-
-    if (meta.has_chat_template && meta.default_system.empty() && !allow_approx && family == "hf_jinja") {
+    // Phi-3 and other full-jinja models: refuse approximate formatters unless allowed.
+    if (family == "hf_jinja" && !allow_approx) {
         throw std::runtime_error(
             "this model needs the full HF jinja chat_template. "
             "Use: python3 tools/hf_render_chat.py --meta <model.meta.json> --user '...' --out p.txt && "
             + std::string(argv[0]) + " generate --prompt-file p.txt ... "
             "Or pass --allow-approx-chat --chat-family chatml.");
     }
+    if (family == "hf_jinja") family = "chatml";  // only after allow_approx
+
+    // Prefer embedded default system so C++ chatml is usable without Python for ChatML models.
+    const bool can_use_embedded =
+        (family == "chatml" || family == "llama3" || family == "tinyllama" || family == "raw") &&
+        (!meta.has_chat_template || !meta.default_system.empty() || allow_approx);
+
     if (meta.has_chat_template && !can_use_embedded && !allow_approx) {
         std::cerr << "warning: using C++ chat formatter; for exact HF template quality use "
                      "tools/hf_render_chat.py (or ensure default_system is in meta).\n";
     }
-    if (family == "hf_jinja") family = "chatml";
 
     auto resolve_system = [&](const std::string& cli_system) -> std::string {
         if (!cli_system.empty()) return cli_system;
@@ -256,8 +258,8 @@ int cmd_chat(int argc, char** argv) {
     };
 
     if (interactive) {
-        // Multi-turn REPL using running KV is not implemented; each turn is independent generate.
-        std::cerr << "nanollm interactive chat (family=" << family
+        // Independent single-turn generates (no conversation history / persistent KV).
+        std::cerr << "nanollm interactive chat (single-turn, family=" << family
                   << "). Empty line or Ctrl-D to exit.\n";
         std::string line;
         while (true) {
@@ -267,7 +269,7 @@ int cmd_chat(int argc, char** argv) {
             const std::string system = resolve_system(get_arg(argc, argv, "--system", ""));
             const std::string prompt = build_chat_prompt(family, system, line);
             std::cerr << "assistant> " << std::flush;
-            // Clone argv-like generation by calling run_generate_prompt for this turn.
+            // Reload model each turn (simple path; load once is a follow-up).
             if (run_generate_prompt(argc, argv, prompt) != 0) return 1;
         }
         return 0;
@@ -308,6 +310,9 @@ int cmd_quantize(int argc, char** argv) {
     const long long bits = get_ll(argc, argv, "--bits", 8);
     const long long group_size = get_ll(argc, argv, "--group-size", nanollm::kDefaultInt4GroupSize);
     const bool quant_emb = has_flag(argc, argv, "--quantize-embeddings");
+    if (quant_emb && bits != 8) {
+        throw std::runtime_error("--quantize-embeddings is only supported with --bits 8");
+    }
     auto file = nanollm::load_model(model_in);
     if (file.weight_format != nanollm::WeightFormat::F32) {
         throw std::runtime_error("input model is already non-f32; only f32 -> int8/int4 supported");

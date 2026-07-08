@@ -60,7 +60,11 @@ SUPPORTED_ARCH = {"LlamaForCausalLM", "Qwen2ForCausalLM", "MistralForCausalLM", 
 def _tensor_from_state(state, key: str) -> np.ndarray:
     if key not in state:
         raise KeyError(f"missing weight key: {key}")
-    return state[key].detach().cpu().numpy()
+    t = state[key]
+    # Accept torch tensors (HF export) or numpy arrays (unit tests).
+    if hasattr(t, "detach"):
+        return t.detach().cpu().numpy()
+    return np.ascontiguousarray(np.asarray(t))
 
 
 def _split_phi3_layer_weights(
@@ -394,12 +398,21 @@ def export_hf(
     scaling = getattr(cfg, "rope_scaling", None) or {}
     if not isinstance(scaling, dict):
         scaling = {}
-    rope_scaling_factor = float(scaling.get("factor") or 1.0)
+    # Phi-3-128k stores original_max at top-level config, not inside rope_scaling.
     rope_original_max = int(
         scaling.get("original_max_position_embeddings")
-        or getattr(cfg, "max_position_embeddings", 0)
+        or getattr(cfg, "original_max_position_embeddings", None)
         or 0
     )
+    if rope_original_max <= 0:
+        rope_original_max = int(getattr(cfg, "max_position_embeddings", 0) or 0)
+    # Missing factor: linear/dynamic default 1.0; LongRoPE uses max/original like transformers.
+    if scaling.get("factor") is not None:
+        rope_scaling_factor = float(scaling.get("factor"))
+    elif rope_type_l == "longrope" and rope_original_max > 0 and context_len > 0:
+        rope_scaling_factor = float(context_len) / float(rope_original_max)
+    else:
+        rope_scaling_factor = 1.0
     rope_beta_fast = float(scaling.get("beta_fast") or 32.0)
     rope_beta_slow = float(scaling.get("beta_slow") or 1.0)
     rope_attention_factor = float(scaling.get("attention_factor") or 0.0)
@@ -421,6 +434,20 @@ def export_hf(
     if dim // n_heads != head_dim and not hasattr(cfg, "head_dim"):
         # Prefer explicit head_dim when present (some configs).
         head_dim = dim // n_heads
+    if rope_type_l == "longrope":
+        n_freq = head_dim // 2
+        if rope_original_max <= 0:
+            raise SystemExit("longrope requires original_max_position_embeddings > 0")
+        if not rope_long_factor or len(rope_long_factor) != n_freq:
+            raise SystemExit(
+                f"longrope long_factor must have length head_dim/2={n_freq}, got "
+                f"{0 if not rope_long_factor else len(rope_long_factor)}"
+            )
+        if not rope_short_factor or len(rope_short_factor) != n_freq:
+            raise SystemExit(
+                f"longrope short_factor must have length head_dim/2={n_freq}, got "
+                f"{0 if not rope_short_factor else len(rope_short_factor)}"
+            )
     kv_dim = n_kv_heads * head_dim
     q_dim = n_heads * head_dim
     primary_arch = (getattr(cfg, "architectures", None) or ["LlamaForCausalLM"])[0]
