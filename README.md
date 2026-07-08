@@ -129,6 +129,19 @@ Notes:
 - History is **textual** (re-encoded each turn); KV is reset every generate. Context can grow with turns.
 - For **exact** HF jinja templates, still prefer `tools/hf_render_chat.py`.
 
+## Speculative decoding
+
+Use a smaller **draft** model (same tokenizer / vocab) to propose tokens; the target verifies and accepts a prefix (Leviathan et al.).
+
+```bash
+./build/nanollm generate --model target.nanollm --draft-model draft.nanollm \
+  --tokenizer model.nllmtok --prompt "Once upon a time" \
+  --max-tokens 64 --temperature 0 --spec-gamma 4
+# stderr includes draft_proposed / draft_accepted / accept_rate
+```
+
+Greedy (`--temperature 0`) with an identical draft accepts all proposals (matches baseline). A weaker draft still yields correct target samples with partial acceptance.
+
 ## Build
 
 ```bash

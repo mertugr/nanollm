@@ -96,6 +96,14 @@ void KVCache::commit(index_t pos) {
     ++seq_len_;
 }
 
+void KVCache::rewind(index_t new_seq_len) {
+    if (new_seq_len < 0 || new_seq_len > seq_len_) {
+        throw ValueError("KVCache::rewind requires 0 <= new_seq_len <= seq_len (got " +
+                         std::to_string(new_seq_len) + ", seq_len=" + std::to_string(seq_len_) + ")");
+    }
+    seq_len_ = new_seq_len;
+}
+
 const Tensor& KVCache::k_storage(index_t layer) const {
     validate_layer(layer);
     return k_[static_cast<std::size_t>(layer)];

@@ -22,6 +22,34 @@ ModelConfig tiny_config() {
 
 }  // namespace
 
+NANOLLM_TEST(kv_cache_rewind_truncates_seq_len) {
+    ModelConfig cfg;
+    cfg.dim = 8;
+    cfg.n_layers = 1;
+    cfg.n_heads = 2;
+    cfg.n_kv_heads = 2;
+    cfg.vocab_size = 16;
+    cfg.ffn_dim = 16;
+    cfg.context_len = 32;
+    cfg.bos_token_id = 1;
+    cfg.eos_token_id = 2;
+    cfg.unk_token_id = 0;
+    KVCache cache(cfg, 16);
+    const index_t hd = cfg.head_dim();
+    Tensor k = Tensor::zeros({cfg.n_kv_heads, hd});
+    Tensor v = Tensor::zeros({cfg.n_kv_heads, hd});
+    cache.write(0, 0, k, v);
+    cache.commit(0);
+    cache.write(0, 1, k, v);
+    cache.commit(1);
+    EXPECT_TRUE(cache.seq_len() == 2);
+    cache.rewind(1);
+    EXPECT_TRUE(cache.seq_len() == 1);
+    cache.rewind(0);
+    EXPECT_TRUE(cache.seq_len() == 0);
+    EXPECT_THROW(cache.rewind(1));
+}
+
 NANOLLM_TEST(kv_cache_write_prefix_commit) {
     const ModelConfig cfg = tiny_config();
     KVCache cache(cfg, cfg.context_len);

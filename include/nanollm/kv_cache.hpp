@@ -39,6 +39,10 @@ public:
     // Commit a finished decode step: requires pos == seq_len().
     void commit(index_t pos);
 
+    // Truncate committed length (speculative decoding reject path).
+    // Requires 0 <= new_seq_len <= seq_len(). Does not zero storage.
+    void rewind(index_t new_seq_len);
+
     const Tensor& k_storage(index_t layer) const;
     const Tensor& v_storage(index_t layer) const;
 
