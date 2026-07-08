@@ -106,6 +106,22 @@ void write_config(std::ostream& out, const ModelConfig& config, WeightFormat wei
         write_bytes(out, config.rope_scaling.short_factor.data(),
                     config.rope_scaling.short_factor.size() * sizeof(f32));
     }
+    // v7 architecture extensions
+    write_pod<std::int64_t>(out, config.head_dim_explicit);
+    write_pod<std::uint8_t>(out, static_cast<std::uint8_t>(config.rms_norm_style));
+    write_pod<std::uint8_t>(out, static_cast<std::uint8_t>(config.hidden_act));
+    write_pod<f32>(out, config.query_pre_attn_scalar);
+    write_pod<f32>(out, config.attn_logit_softcap);
+    write_pod<f32>(out, config.final_logit_softcap);
+    write_pod<f32>(out, config.embed_scale);
+    write_pod<std::int64_t>(out, config.sliding_window);
+    write_pod<std::uint8_t>(out, config.has_post_norms ? 1 : 0);
+    write_pod<std::int64_t>(out, config.num_experts);
+    write_pod<std::int64_t>(out, config.num_experts_per_tok);
+    write_pod<std::uint32_t>(out, static_cast<std::uint32_t>(config.layer_is_sliding.size()));
+    if (!config.layer_is_sliding.empty()) {
+        write_bytes(out, config.layer_is_sliding.data(), config.layer_is_sliding.size());
+    }
 }
 
 void write_quant_matrix(std::ostream& out, const QuantMatrix& qm) {
@@ -241,6 +257,24 @@ ConfigHeader read_config_fields(std::istream& in, std::uint32_t version) {
             read_bytes(in, config.rope_scaling.short_factor.data(), n_short * sizeof(f32));
         }
     }
+    if (version >= 7) {
+        config.head_dim_explicit = read_pod<std::int64_t>(in);
+        config.rms_norm_style = static_cast<RmsNormStyle>(read_pod<std::uint8_t>(in));
+        config.hidden_act = static_cast<HiddenAct>(read_pod<std::uint8_t>(in));
+        config.query_pre_attn_scalar = read_pod<f32>(in);
+        config.attn_logit_softcap = read_pod<f32>(in);
+        config.final_logit_softcap = read_pod<f32>(in);
+        config.embed_scale = read_pod<f32>(in);
+        config.sliding_window = read_pod<std::int64_t>(in);
+        config.has_post_norms = read_pod<std::uint8_t>(in) != 0;
+        config.num_experts = read_pod<std::int64_t>(in);
+        config.num_experts_per_tok = read_pod<std::int64_t>(in);
+        const auto n_slide = read_pod<std::uint32_t>(in);
+        config.layer_is_sliding.resize(n_slide);
+        if (n_slide > 0) {
+            read_bytes(in, config.layer_is_sliding.data(), n_slide);
+        }
+    }
     validate_model_config(config);
     return hdr;
 }
@@ -271,10 +305,26 @@ void save_model(const std::string& path, const ModelConfig& config, const ModelW
             write_tensor(out, layer.bv);
         }
         write_tensor(out, layer.wo);
+        if (config.has_post_norms) {
+            write_tensor(out, layer.post_attn_norm);
+        }
         write_tensor(out, layer.ffn_norm);
-        write_tensor(out, layer.w_gate);
-        write_tensor(out, layer.w_up);
-        write_tensor(out, layer.w_down);
+        if (config.num_experts > 0) {
+            write_tensor(out, layer.moe_router);
+            for (index_t e = 0; e < config.num_experts; ++e) {
+                const auto ei = static_cast<std::size_t>(e);
+                write_tensor(out, layer.expert_w_gate[ei]);
+                write_tensor(out, layer.expert_w_up[ei]);
+                write_tensor(out, layer.expert_w_down[ei]);
+            }
+        } else {
+            write_tensor(out, layer.w_gate);
+            write_tensor(out, layer.w_up);
+            write_tensor(out, layer.w_down);
+        }
+        if (config.has_post_norms) {
+            write_tensor(out, layer.post_ffn_norm);
+        }
     }
     write_tensor(out, weights.final_norm);
     if (config.tie_embeddings) {
@@ -287,6 +337,9 @@ void save_model(const std::string& path, const ModelConfig& config, const ModelW
 
 void save_model_int8(const std::string& path, const ModelConfig& config, const QuantModelWeights& qweights) {
     validate_model_config(config);
+    if (config.num_experts > 0 || config.has_post_norms) {
+        throw ValueError("save_model_int8 does not support MoE or Gemma2 post-norms yet");
+    }
     qweights.validate(config);
     // int8 path stores an explicit lm_head always (even if source was tied).
     if (config.tie_embeddings) {
@@ -331,6 +384,9 @@ void save_model_int8(const std::string& path, const ModelConfig& config, const Q
 
 void save_model_int4(const std::string& path, const ModelConfig& config, const Quant4ModelWeights& q4weights) {
     validate_model_config(config);
+    if (config.num_experts > 0 || config.has_post_norms) {
+        throw ValueError("save_model_int4 does not support MoE or Gemma2 post-norms yet");
+    }
     q4weights.validate(config);
     if (config.tie_embeddings) {
         throw ValueError("save_model_int4 requires config.tie_embeddings=false (materialize lm_head first)");
@@ -386,6 +442,13 @@ ModelFile load_model(const std::string& path) {
     const ConfigHeader hdr = read_config_fields(in, version);
     file.config = hdr.config;
     file.weight_format = hdr.weight_format;
+
+    if (file.weight_format == WeightFormat::Int8PerColumn ||
+        file.weight_format == WeightFormat::Int4Grouped) {
+        if (file.config.num_experts > 0 || file.config.has_post_norms) {
+            throw IoError("quantized format does not support MoE or Gemma2 post-norms yet");
+        }
+    }
 
     if (file.weight_format == WeightFormat::Int8PerColumn) {
         // v6+: emb quant flag precedes embeddings payload.
@@ -472,10 +535,29 @@ ModelFile load_model(const std::string& path) {
             layer.bv = read_tensor(in);
         }
         layer.wo = read_tensor(in);
+        if (file.config.has_post_norms) {
+            layer.post_attn_norm = read_tensor(in);
+        }
         layer.ffn_norm = read_tensor(in);
-        layer.w_gate = read_tensor(in);
-        layer.w_up = read_tensor(in);
-        layer.w_down = read_tensor(in);
+        if (file.config.num_experts > 0) {
+            layer.moe_router = read_tensor(in);
+            layer.expert_w_gate.resize(static_cast<std::size_t>(file.config.num_experts));
+            layer.expert_w_up.resize(static_cast<std::size_t>(file.config.num_experts));
+            layer.expert_w_down.resize(static_cast<std::size_t>(file.config.num_experts));
+            for (index_t e = 0; e < file.config.num_experts; ++e) {
+                const auto ei = static_cast<std::size_t>(e);
+                layer.expert_w_gate[ei] = read_tensor(in);
+                layer.expert_w_up[ei] = read_tensor(in);
+                layer.expert_w_down[ei] = read_tensor(in);
+            }
+        } else {
+            layer.w_gate = read_tensor(in);
+            layer.w_up = read_tensor(in);
+            layer.w_down = read_tensor(in);
+        }
+        if (file.config.has_post_norms) {
+            layer.post_ffn_norm = read_tensor(in);
+        }
     }
     file.weights.final_norm = read_tensor(in);
     const auto tied = read_pod<std::uint8_t>(in) != 0;

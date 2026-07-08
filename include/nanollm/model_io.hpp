@@ -14,7 +14,8 @@ inline constexpr char kModelMagic[4] = {'N', 'L', 'L', 'M'};
 // v4: has_qkv_bias after weight_format; optional bq/bk/bv per layer after wv
 // v5: rope_scaling block after has_qkv_bias
 // v6: longrope factor vectors + int8 emb quant flag
-inline constexpr std::uint32_t kModelFormatVersion = 6;
+// v7: Gemma2 (post-norms, GeGLU, softcap, sliding) + Mixtral MoE
+inline constexpr std::uint32_t kModelFormatVersion = 7;
 
 enum class WeightFormat : std::uint8_t {
     F32 = 0,

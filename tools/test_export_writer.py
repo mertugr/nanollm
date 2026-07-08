@@ -9,7 +9,12 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from nanollm_format import NLLM_MAGIC, NTOK_MAGIC, write_model, write_tokenizer, write_meta
-from hf_export import _split_phi3_layer_weights, _split_llama_like_layer_weights
+from hf_export import (
+    _split_phi3_layer_weights,
+    _split_llama_like_layer_weights,
+    _split_gemma2_layer_weights,
+    _split_mixtral_layer_weights,
+)
 
 
 def test_write_formats() -> None:
@@ -126,6 +131,57 @@ def test_phi3_fused_split() -> None:
     print("test_phi3_fused_split: ok")
 
 
+def test_gemma2_split() -> None:
+    dim, n_heads, n_kv, ffn = 32, 4, 2, 64
+    head = dim // n_heads
+    q_dim, kv_dim = n_heads * head, n_kv * head
+    state = {
+        "model.layers.0.self_attn.q_proj.weight": np.random.randn(q_dim, dim).astype(np.float32),
+        "model.layers.0.self_attn.k_proj.weight": np.random.randn(kv_dim, dim).astype(np.float32),
+        "model.layers.0.self_attn.v_proj.weight": np.random.randn(kv_dim, dim).astype(np.float32),
+        "model.layers.0.self_attn.o_proj.weight": np.random.randn(dim, q_dim).astype(np.float32),
+        "model.layers.0.mlp.gate_proj.weight": np.random.randn(ffn, dim).astype(np.float32),
+        "model.layers.0.mlp.up_proj.weight": np.random.randn(ffn, dim).astype(np.float32),
+        "model.layers.0.mlp.down_proj.weight": np.random.randn(dim, ffn).astype(np.float32),
+        "model.layers.0.input_layernorm.weight": np.ones(dim, np.float32),
+        "model.layers.0.post_attention_layernorm.weight": np.ones(dim, np.float32) * 0.5,
+        "model.layers.0.pre_feedforward_layernorm.weight": np.ones(dim, np.float32) * 0.25,
+        "model.layers.0.post_feedforward_layernorm.weight": np.ones(dim, np.float32) * 0.125,
+    }
+    layer = _split_gemma2_layer_weights(state, 0, dim, q_dim, kv_dim, ffn)
+    assert layer["post_attn_norm"].shape == (dim,)
+    assert layer["post_ffn_norm"].shape == (dim,)
+    assert layer["ffn_norm"].shape == (dim,)
+    assert np.allclose(layer["post_attn_norm"], 0.5)
+    assert layer["w_gate"].shape == (dim, ffn)
+    print("test_gemma2_split: ok")
+
+
+def test_mixtral_split() -> None:
+    dim, n_heads, n_kv, ffn, E = 32, 4, 2, 64, 4
+    head = dim // n_heads
+    q_dim, kv_dim = n_heads * head, n_kv * head
+    state = {
+        "model.layers.0.self_attn.q_proj.weight": np.random.randn(q_dim, dim).astype(np.float32),
+        "model.layers.0.self_attn.k_proj.weight": np.random.randn(kv_dim, dim).astype(np.float32),
+        "model.layers.0.self_attn.v_proj.weight": np.random.randn(kv_dim, dim).astype(np.float32),
+        "model.layers.0.self_attn.o_proj.weight": np.random.randn(dim, q_dim).astype(np.float32),
+        "model.layers.0.input_layernorm.weight": np.ones(dim, np.float32),
+        "model.layers.0.post_attention_layernorm.weight": np.ones(dim, np.float32),
+        "model.layers.0.mlp.gate.weight": np.random.randn(E, dim).astype(np.float32),
+        "model.layers.0.mlp.experts.gate_up_proj": np.random.randn(E, 2 * ffn, dim).astype(np.float32),
+        "model.layers.0.mlp.experts.down_proj": np.random.randn(E, dim, ffn).astype(np.float32),
+    }
+    layer = _split_mixtral_layer_weights(state, 0, dim, q_dim, kv_dim, ffn, E)
+    assert layer["moe_router"].shape == (dim, E)
+    assert len(layer["expert_w_gate"]) == E
+    assert layer["expert_w_gate"][0].shape == (dim, ffn)
+    assert layer["expert_w_down"][0].shape == (ffn, dim)
+    print("test_mixtral_split: ok")
+
+
 if __name__ == "__main__":
     test_write_formats()
     test_phi3_fused_split()
+    test_gemma2_split()
+    test_mixtral_split()

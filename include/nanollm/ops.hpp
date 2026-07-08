@@ -11,8 +11,10 @@ Tensor matmul(const Tensor& a, const Tensor& b);
 void matmul_naive(const Tensor& a, const Tensor& b, Tensor& out);
 Tensor matmul_naive(const Tensor& a, const Tensor& b);
 
-void rmsnorm(const Tensor& x, const Tensor& weight, Tensor& out, f32 eps = 1e-5f);
-Tensor rmsnorm(const Tensor& x, const Tensor& weight, f32 eps = 1e-5f);
+void rmsnorm(const Tensor& x, const Tensor& weight, Tensor& out, f32 eps = 1e-5f,
+             RmsNormStyle style = RmsNormStyle::Llama);
+Tensor rmsnorm(const Tensor& x, const Tensor& weight, f32 eps = 1e-5f,
+               RmsNormStyle style = RmsNormStyle::Llama);
 
 void softmax_inplace(Tensor& x);
 Tensor softmax(const Tensor& x);
@@ -20,6 +22,13 @@ Tensor softmax(const Tensor& x);
 void silu(const Tensor& x, Tensor& out);
 Tensor silu(const Tensor& x);
 void silu_inplace(Tensor& x);
+
+// HF gelu_pytorch_tanh approximate GELU (Gemma2).
+void gelu_tanh(const Tensor& x, Tensor& out);
+Tensor gelu_tanh(const Tensor& x);
+
+// softcap: y = cap * tanh(x / cap); no-op if cap <= 0.
+void softcap_inplace(Tensor& x, f32 cap);
 
 // Compute inv_freq[j] for j in [0, head_dim/2) matching HF arange(0,d,2)/d convention.
 // seq_len is used by Dynamic NTK (typically current sequence length, floored by context_len).

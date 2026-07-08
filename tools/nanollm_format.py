@@ -10,7 +10,7 @@ from typing import BinaryIO, Iterable
 import numpy as np
 
 NLLM_MAGIC = b"NLLM"
-NLLM_VERSION = 6
+NLLM_VERSION = 7
 NTOK_MAGIC = b"NTOK"
 NTOK_VERSION = 4
 MAX_DIMS = 4
@@ -75,6 +75,19 @@ def write_model(
     rope_yarn_truncate: bool = True,
     rope_long_factor: list[float] | None = None,
     rope_short_factor: list[float] | None = None,
+    # v7
+    head_dim_explicit: int = 0,
+    rms_norm_style: int = 0,  # 0 llama, 1 gemma (1+w)
+    hidden_act: int = 0,  # 0 silu, 1 gelu_tanh
+    query_pre_attn_scalar: float = 0.0,
+    attn_logit_softcap: float = 0.0,
+    final_logit_softcap: float = 0.0,
+    embed_scale: float = 1.0,
+    sliding_window: int = 0,
+    has_post_norms: bool = False,
+    num_experts: int = 0,
+    num_experts_per_tok: int = 0,
+    layer_is_sliding: list[int] | None = None,
 ) -> None:
     if tok_embeddings.shape != (vocab_size, dim):
         raise ValueError(
@@ -125,6 +138,22 @@ def write_model(
         out.write(struct.pack("<I", len(sf)))
         if sf:
             out.write(np.asarray(sf, dtype=np.float32).tobytes(order="C"))
+        # v7 arch block
+        out.write(struct.pack("<q", int(head_dim_explicit)))
+        out.write(struct.pack("<B", int(rms_norm_style) & 0xFF))
+        out.write(struct.pack("<B", int(hidden_act) & 0xFF))
+        out.write(struct.pack("<f", float(query_pre_attn_scalar)))
+        out.write(struct.pack("<f", float(attn_logit_softcap)))
+        out.write(struct.pack("<f", float(final_logit_softcap)))
+        out.write(struct.pack("<f", float(embed_scale)))
+        out.write(struct.pack("<q", int(sliding_window)))
+        out.write(struct.pack("<B", 1 if has_post_norms else 0))
+        out.write(struct.pack("<q", int(num_experts)))
+        out.write(struct.pack("<q", int(num_experts_per_tok)))
+        slide = list(layer_is_sliding or [])
+        out.write(struct.pack("<I", len(slide)))
+        if slide:
+            out.write(bytes(int(x) & 0xFF for x in slide))
         write_tensor(out, tok_embeddings)
         for layer in layers:
             for key in ("attn_norm", "wq", "wk", "wv"):
@@ -132,8 +161,21 @@ def write_model(
             if has_qkv_bias:
                 for key in ("bq", "bk", "bv"):
                     write_tensor(out, layer[key])
-            for key in ("wo", "ffn_norm", "w_gate", "w_up", "w_down"):
-                write_tensor(out, layer[key])
+            write_tensor(out, layer["wo"])
+            if has_post_norms:
+                write_tensor(out, layer["post_attn_norm"])
+            write_tensor(out, layer["ffn_norm"])
+            if num_experts > 0:
+                write_tensor(out, layer["moe_router"])
+                for e in range(num_experts):
+                    write_tensor(out, layer["expert_w_gate"][e])
+                    write_tensor(out, layer["expert_w_up"][e])
+                    write_tensor(out, layer["expert_w_down"][e])
+            else:
+                for key in ("w_gate", "w_up", "w_down"):
+                    write_tensor(out, layer[key])
+            if has_post_norms:
+                write_tensor(out, layer["post_ffn_norm"])
         write_tensor(out, final_norm)
         if tie_embeddings:
             out.write(struct.pack("<B", 1))
