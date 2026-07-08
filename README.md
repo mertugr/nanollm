@@ -10,7 +10,7 @@ No external ML or math libraries at runtime — tensors, ops, attention, KV cach
 - Phase 2: `.nanollm` weights I/O, tokenizer, sampler, `generate`, CLI
 - Phase 3: small real checkpoints (default: Karpathy `stories15M`), SentencePiece `▁` + score BPE, export tools
 - Phase 3.1: strong Hugging Face export/parity path, chat families, multi-stop tokens, `encode`/`dump-logits`
-- Phase 4 **complete** (+ follow-ons): int8/int4 (+ optional emb quant), NEON GEMV, multi-thread f32 matmul, Qwen2/Mistral/Phi3 export, RoPE default/linear/dynamic/YaRN/LongRoPE, interactive chat, CI
+- Phase 4 **complete** (+ follow-ons): int8/int4 (+ optional emb quant), NEON GEMV, multi-thread f32 matmul, Qwen2/Mistral/Phi3/Gemma2/Mixtral export, RoPE default/linear/dynamic/YaRN/LongRoPE, interactive chat, CI
 
 ## Int8 quantized weights (Phase 4)
 
@@ -36,6 +36,28 @@ Token embeddings and RMSNorm weights remain **f32** for accuracy. Activations st
 On `stories15M`, greedy (`--temperature 0`) text matches the f32 baseline for the standard demo prompt.
 Format: `.nanollm` **v3** with `weight_format=Int8PerColumn`. Re-export/quantize after pulling.
 
+
+## Gemma 2 / Mixtral (format v7)
+
+Supported HF architectures (export + f32 runtime; int8/int4 not yet for these extras):
+
+| Arch | Key differences from Llama |
+|------|----------------------------|
+| **Gemma2ForCausalLM** | Gemma RMSNorm `x*(1+w)`; **4 norms/layer** (pre/post attn + pre/post FFN); GeGLU (`gelu_pytorch_tanh`); attn + final **logit softcap**; `query_pre_attn_scalar` scale; optional **sliding window** (even layers); emb scale `sqrt(dim)` |
+| **MixtralForCausalLM** | Llama-like attn + **sparse MoE** FFN (`num_local_experts` / `num_experts_per_tok`, top-k softmax router, SwiGLU experts) |
+
+```bash
+# tiny CI models (needs tools/requirements-export.txt)
+python3 tools/hf_export.py --hf hf-internal-testing/tiny-random-Gemma2ForCausalLM \
+  --model-out models/gemma2-tiny/model.nanollm --tokenizer-out models/gemma2-tiny/model.nllmtok
+python3 tools/hf_parity.py --hf hf-internal-testing/tiny-random-Gemma2ForCausalLM \
+  --model models/gemma2-tiny/model.nanollm --tokenizer models/gemma2-tiny/model.nllmtok --bin ./build/nanollm
+
+python3 tools/hf_export.py --hf hf-internal-testing/tiny-random-MixtralForCausalLM \
+  --model-out models/mixtral-tiny/model.nanollm --tokenizer-out models/mixtral-tiny/model.nllmtok
+python3 tools/hf_parity.py --hf hf-internal-testing/tiny-random-MixtralForCausalLM \
+  --model models/mixtral-tiny/model.nanollm --tokenizer models/mixtral-tiny/model.nllmtok --bin ./build/nanollm
+```
 
 ## Qwen2-0.5B-Instruct
 

@@ -60,8 +60,8 @@ void validate_model_config(const ModelConfig& config) {
         config.vocab_size <= 0 || config.ffn_dim <= 0 || config.context_len <= 0) {
         throw ValueError("ModelConfig fields must be positive");
     }
-    if (config.dim % config.n_heads != 0) {
-        throw ValueError("dim must be divisible by n_heads");
+    if (config.head_dim_explicit <= 0 && config.dim % config.n_heads != 0) {
+        throw ValueError("dim must be divisible by n_heads when head_dim is not set");
     }
     if (config.n_heads % config.n_kv_heads != 0) {
         throw ValueError("n_heads must be divisible by n_kv_heads");
@@ -87,14 +87,28 @@ void validate_model_config(const ModelConfig& config) {
             throw ValueError("LongRoPE long_factor/short_factor must have length head_dim/2");
         }
     }
+    if (config.num_experts < 0 || config.num_experts_per_tok < 0) {
+        throw ValueError("MoE expert counts must be non-negative");
+    }
+    if (config.num_experts > 0) {
+        if (config.num_experts_per_tok <= 0 || config.num_experts_per_tok > config.num_experts) {
+            throw ValueError("num_experts_per_tok must be in [1, num_experts]");
+        }
+    }
+    if (!config.layer_is_sliding.empty() &&
+        static_cast<index_t>(config.layer_is_sliding.size()) != config.n_layers) {
+        throw ValueError("layer_is_sliding size must equal n_layers");
+    }
+    if (config.sliding_window < 0) {
+        throw ValueError("sliding_window must be non-negative");
+    }
 }
 
 void TransformerLayerWeights::validate(const ModelConfig& config) const {
     validate_model_config(config);
     const index_t dim = config.dim;
-    const index_t head_dim = config.head_dim();
-    const index_t q_dim = config.n_heads * head_dim;
-    const index_t kv_dim = config.n_kv_heads * head_dim;
+    const index_t q_dim = config.q_dim();
+    const index_t kv_dim = config.kv_dim();
     require_shape(attn_norm, Shape{dim}, "attn_norm");
     require_shape(wq, Shape{dim, q_dim}, "wq");
     require_shape(wk, Shape{dim, kv_dim}, "wk");
@@ -104,9 +118,28 @@ void TransformerLayerWeights::validate(const ModelConfig& config) const {
     require_optional_bias(bv, kv_dim, config.has_qkv_bias, "bv");
     require_shape(wo, Shape{q_dim, dim}, "wo");
     require_shape(ffn_norm, Shape{dim}, "ffn_norm");
-    require_shape(w_gate, Shape{dim, config.ffn_dim}, "w_gate");
-    require_shape(w_up, Shape{dim, config.ffn_dim}, "w_up");
-    require_shape(w_down, Shape{config.ffn_dim, dim}, "w_down");
+    if (config.has_post_norms) {
+        require_shape(post_attn_norm, Shape{dim}, "post_attn_norm");
+        require_shape(post_ffn_norm, Shape{dim}, "post_ffn_norm");
+    }
+    if (config.num_experts > 0) {
+        require_shape(moe_router, Shape{dim, config.num_experts}, "moe_router");
+        if (static_cast<index_t>(expert_w_gate.size()) != config.num_experts ||
+            static_cast<index_t>(expert_w_up.size()) != config.num_experts ||
+            static_cast<index_t>(expert_w_down.size()) != config.num_experts) {
+            throw ShapeError("MoE expert weight vectors must have length num_experts");
+        }
+        for (index_t e = 0; e < config.num_experts; ++e) {
+            const auto ei = static_cast<std::size_t>(e);
+            require_shape(expert_w_gate[ei], Shape{dim, config.ffn_dim}, "expert_w_gate");
+            require_shape(expert_w_up[ei], Shape{dim, config.ffn_dim}, "expert_w_up");
+            require_shape(expert_w_down[ei], Shape{config.ffn_dim, dim}, "expert_w_down");
+        }
+    } else {
+        require_shape(w_gate, Shape{dim, config.ffn_dim}, "w_gate");
+        require_shape(w_up, Shape{dim, config.ffn_dim}, "w_up");
+        require_shape(w_down, Shape{config.ffn_dim, dim}, "w_down");
+    }
 }
 
 void ModelWeights::validate(const ModelConfig& config) const {
@@ -216,6 +249,14 @@ ModelWeights make_synthetic_weights(const ModelConfig& config, std::uint32_t see
 }
 
 QuantModelWeights quantize_model_weights(const ModelWeights& weights, bool quantize_embeddings) {
+    for (const auto& L : weights.layers) {
+        if (!L.expert_w_gate.empty() || L.moe_router.numel() > 0) {
+            throw ValueError("int8 quantize does not support MoE layers yet");
+        }
+        if (L.post_attn_norm.numel() > 0 || L.post_ffn_norm.numel() > 0) {
+            throw ValueError("int8 quantize does not support Gemma2 post-norms yet; use f32");
+        }
+    }
     QuantModelWeights out;
     out.emb_quantized = quantize_embeddings;
     if (quantize_embeddings) {

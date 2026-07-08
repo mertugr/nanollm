@@ -23,10 +23,23 @@ from nanollm_format import (
 
 
 def resolve_rope_theta(cfg) -> float:
-    """Resolve RoPE base theta from top-level field or rope_scaling dict."""
+    """Resolve RoPE base theta from top-level field, rope_parameters, or rope_scaling."""
     top = getattr(cfg, "rope_theta", None)
     if top is not None:
         return float(top)
+    # Mixtral / modern HF: rope_parameters dict or object
+    rp = getattr(cfg, "rope_parameters", None)
+    if isinstance(rp, dict) and rp.get("rope_theta") is not None:
+        return float(rp["rope_theta"])
+    if rp is not None and hasattr(rp, "rope_theta") and rp.rope_theta is not None:
+        return float(rp.rope_theta)
+    if rp is not None and hasattr(rp, "get"):
+        try:
+            val = rp.get("rope_theta")
+            if val is not None:
+                return float(val)
+        except Exception:
+            pass
     scaling = getattr(cfg, "rope_scaling", None)
     if isinstance(scaling, dict) and scaling.get("rope_theta") is not None:
         return float(scaling["rope_theta"])
@@ -44,6 +57,18 @@ def resolve_rope_theta(cfg) -> float:
 
 
 def resolve_rope_type(cfg) -> str:
+    rp = getattr(cfg, "rope_parameters", None)
+    if isinstance(rp, dict):
+        t = rp.get("rope_type") or rp.get("type")
+        if t:
+            return str(t)
+    if rp is not None and hasattr(rp, "get"):
+        try:
+            t = rp.get("rope_type") or rp.get("type")
+            if t:
+                return str(t)
+        except Exception:
+            pass
     scaling = getattr(cfg, "rope_scaling", None)
     if isinstance(scaling, dict):
         return str(scaling.get("rope_type") or scaling.get("type") or "default")
@@ -54,7 +79,14 @@ def resolve_rope_type(cfg) -> str:
             pass
     return "default"
 
-SUPPORTED_ARCH = {"LlamaForCausalLM", "Qwen2ForCausalLM", "MistralForCausalLM", "Phi3ForCausalLM"}
+SUPPORTED_ARCH = {
+    "LlamaForCausalLM",
+    "Qwen2ForCausalLM",
+    "MistralForCausalLM",
+    "Phi3ForCausalLM",
+    "Gemma2ForCausalLM",
+    "MixtralForCausalLM",
+}
 
 
 def _tensor_from_state(state, key: str) -> np.ndarray:
@@ -135,6 +167,95 @@ def _split_llama_like_layer_weights(
         if layer["bv"].shape != (kv_dim,):
             raise ValueError(f"layer {layer_idx} bv shape {layer['bv'].shape} expected {(kv_dim,)}")
     return layer
+
+
+def _split_gemma2_layer_weights(
+    state, layer_idx: int, dim: int, q_dim: int, kv_dim: int, ffn_dim: int
+) -> dict:
+    """Gemma2: 4 RMSNorms per layer + GeGLU MLP (gate/up/down)."""
+    p = f"model.layers.{layer_idx}"
+    return {
+        "attn_norm": _tensor_from_state(state, f"{p}.input_layernorm.weight"),
+        "wq": transpose_out_in(_tensor_from_state(state, f"{p}.self_attn.q_proj.weight")),
+        "wk": transpose_out_in(_tensor_from_state(state, f"{p}.self_attn.k_proj.weight")),
+        "wv": transpose_out_in(_tensor_from_state(state, f"{p}.self_attn.v_proj.weight")),
+        "wo": transpose_out_in(_tensor_from_state(state, f"{p}.self_attn.o_proj.weight")),
+        "post_attn_norm": _tensor_from_state(state, f"{p}.post_attention_layernorm.weight"),
+        "ffn_norm": _tensor_from_state(state, f"{p}.pre_feedforward_layernorm.weight"),
+        "w_gate": transpose_out_in(_tensor_from_state(state, f"{p}.mlp.gate_proj.weight")),
+        "w_up": transpose_out_in(_tensor_from_state(state, f"{p}.mlp.up_proj.weight")),
+        "w_down": transpose_out_in(_tensor_from_state(state, f"{p}.mlp.down_proj.weight")),
+        "post_ffn_norm": _tensor_from_state(state, f"{p}.post_feedforward_layernorm.weight"),
+    }
+
+
+def _split_mixtral_layer_weights(
+    state, layer_idx: int, dim: int, q_dim: int, kv_dim: int, ffn_dim: int, num_experts: int
+) -> dict:
+    """Mixtral: dense attn + sparse MoE (router + fused expert gate_up/down)."""
+    p = f"model.layers.{layer_idx}"
+    # Router HF Linear weight [E, dim] -> store [dim, E]
+    router_key = None
+    for cand in (
+        f"{p}.mlp.gate.weight",
+        f"{p}.block_sparse_moe.gate.weight",
+    ):
+        if cand in state:
+            router_key = cand
+            break
+    if router_key is None:
+        raise KeyError(f"missing Mixtral router weight for layer {layer_idx}")
+    router = _tensor_from_state(state, router_key)
+    # Newer HF packs experts as 3D tensors under mlp.experts.*
+    gu_key = f"{p}.mlp.experts.gate_up_proj"
+    dn_key = f"{p}.mlp.experts.down_proj"
+    if gu_key not in state:
+        gu_key = f"{p}.block_sparse_moe.experts.gate_up_proj"
+        dn_key = f"{p}.block_sparse_moe.experts.down_proj"
+    if gu_key in state:
+        gate_up = _tensor_from_state(state, gu_key)  # [E, 2*ffn, dim]
+        down = _tensor_from_state(state, dn_key)  # [E, dim, ffn]
+        if gate_up.shape != (num_experts, 2 * ffn_dim, dim):
+            raise ValueError(
+                f"layer {layer_idx} gate_up_proj shape {gate_up.shape} "
+                f"expected {(num_experts, 2 * ffn_dim, dim)}"
+            )
+        if down.shape != (num_experts, dim, ffn_dim):
+            raise ValueError(
+                f"layer {layer_idx} down_proj shape {down.shape} expected {(num_experts, dim, ffn_dim)}"
+            )
+        expert_w_gate, expert_w_up, expert_w_down = [], [], []
+        for e in range(num_experts):
+            gu = gate_up[e]  # [2*ffn, dim]
+            expert_w_gate.append(transpose_out_in(gu[:ffn_dim, :]))
+            expert_w_up.append(transpose_out_in(gu[ffn_dim:, :]))
+            expert_w_down.append(transpose_out_in(down[e]))  # down[e] is [dim, ffn] -> [ffn, dim]
+    else:
+        # Older per-expert keys: w1=gate, w3=up, w2=down
+        expert_w_gate, expert_w_up, expert_w_down = [], [], []
+        for e in range(num_experts):
+            base = f"{p}.block_sparse_moe.experts.{e}"
+            w1 = _tensor_from_state(state, f"{base}.w1.weight")
+            w3 = _tensor_from_state(state, f"{base}.w3.weight")
+            w2 = _tensor_from_state(state, f"{base}.w2.weight")
+            expert_w_gate.append(transpose_out_in(w1))
+            expert_w_up.append(transpose_out_in(w3))
+            expert_w_down.append(transpose_out_in(w2))
+
+    if router.shape != (num_experts, dim):
+        raise ValueError(f"layer {layer_idx} router shape {router.shape} expected {(num_experts, dim)}")
+    return {
+        "attn_norm": _tensor_from_state(state, f"{p}.input_layernorm.weight"),
+        "wq": transpose_out_in(_tensor_from_state(state, f"{p}.self_attn.q_proj.weight")),
+        "wk": transpose_out_in(_tensor_from_state(state, f"{p}.self_attn.k_proj.weight")),
+        "wv": transpose_out_in(_tensor_from_state(state, f"{p}.self_attn.v_proj.weight")),
+        "wo": transpose_out_in(_tensor_from_state(state, f"{p}.self_attn.o_proj.weight")),
+        "ffn_norm": _tensor_from_state(state, f"{p}.post_attention_layernorm.weight"),
+        "moe_router": np.ascontiguousarray(router.T.astype(np.float32)),  # [dim, E]
+        "expert_w_gate": expert_w_gate,
+        "expert_w_up": expert_w_up,
+        "expert_w_down": expert_w_down,
+    }
 
 
 def _require_hf():
@@ -267,19 +388,21 @@ def classify_tokenizer_backend(
     if tok_json is not None:
         merges_raw = (tok_json.get("model") or {}).get("merges")
 
+    # Gemma / Llama SPM-style BPE uses ▁; do not misclassify just because Ġ appears as a rare id.
+    is_gemma_sp = "gemma" in tok_class or (has_sp_marker and "llama" in tok_class)
     is_gpt2_byte = False
     if "gpt2" in tok_class or "qwen" in tok_class:
         # Qwen2 uses GPT-2-style byte-level BPE (Ġ / Ċ) with merges.
         is_gpt2_byte = True
-    elif has_gpt2_space and has_newline_standin and merges_raw:
+    elif has_gpt2_space and has_newline_standin and merges_raw and not is_gemma_sp and not has_sp_marker:
         is_gpt2_byte = True
 
     if is_gpt2_byte and merges_raw:
         return "gpt2_byte_bpe", BACKEND_GPT2_BYTE_BPE
-    if merges_raw and not is_gpt2_byte:
-        if has_sp_marker and not has_newline_standin:
+    if merges_raw:
+        if has_sp_marker and not (has_gpt2_space and has_newline_standin and not is_gemma_sp):
             return "hf_bpe_merges", BACKEND_MERGE_LITERAL
-        if has_gpt2_space and has_newline_standin:
+        if has_gpt2_space and has_newline_standin and not is_gemma_sp:
             return "gpt2_byte_bpe", BACKEND_GPT2_BYTE_BPE
         return "hf_bpe_merges", BACKEND_MERGE_LITERAL
     if scores is not None:
@@ -320,6 +443,10 @@ def _infer_chat_family(model_id: str, tokenizer) -> str:
         return "chatml"  # Qwen2 instruct uses ChatML + default system in HF jinja
     if "phi-3" in mid or "phi3" in mid:
         return "hf_jinja"  # Phi-3 uses a custom chat template; prefer hf_render_chat
+    if "gemma" in mid:
+        return "hf_jinja"  # Gemma chat templates are custom
+    if "mixtral" in mid or "mistral" in mid:
+        return "hf_jinja" if tmpl else "raw"
     if "chatml" in tmpl or "<|im_start|>" in tmpl:
         return "chatml"
     if "<|begin_of_text|>" in tmpl or "header_id" in tmpl:
@@ -430,10 +557,13 @@ def export_hf(
     if not tie and "lm_head.weight" not in state:
         tie = True
 
-    head_dim = int(getattr(cfg, "head_dim", None) or (dim // n_heads))
-    if dim // n_heads != head_dim and not hasattr(cfg, "head_dim"):
-        # Prefer explicit head_dim when present (some configs).
+    cfg_head = getattr(cfg, "head_dim", None)
+    if cfg_head is not None:
+        head_dim = int(cfg_head)
+        head_dim_explicit = head_dim
+    else:
         head_dim = dim // n_heads
+        head_dim_explicit = 0
     if rope_type_l == "longrope":
         n_freq = head_dim // 2
         if rope_original_max <= 0:
@@ -451,17 +581,57 @@ def export_hf(
     kv_dim = n_kv_heads * head_dim
     q_dim = n_heads * head_dim
     primary_arch = (getattr(cfg, "architectures", None) or ["LlamaForCausalLM"])[0]
+    is_gemma2 = primary_arch == "Gemma2ForCausalLM" or getattr(cfg, "model_type", "") == "gemma2"
+    is_mixtral = primary_arch == "MixtralForCausalLM" or getattr(cfg, "model_type", "") == "mixtral"
     # Phi-3 fuses QKV / gate+up; detect by arch or weight key.
     is_phi3 = primary_arch == "Phi3ForCausalLM" or (
         "model.layers.0.self_attn.qkv_proj.weight" in state
     )
-    # Qwen2 has q/k/v biases; Llama / Mistral / Phi-3 typically do not.
-    has_qkv_bias = (not is_phi3) and ("model.layers.0.self_attn.q_proj.bias" in state)
+    # Qwen2 has q/k/v biases; Llama / Mistral / Phi-3 / Gemma2 / Mixtral typically do not.
+    has_qkv_bias = (
+        (not is_phi3)
+        and (not is_gemma2)
+        and (not is_mixtral)
+        and ("model.layers.0.self_attn.q_proj.bias" in state)
+    )
+
+    num_experts = int(getattr(cfg, "num_local_experts", 0) or 0) if is_mixtral else 0
+    num_experts_per_tok = int(getattr(cfg, "num_experts_per_tok", 0) or 0) if is_mixtral else 0
+    if is_mixtral and (num_experts <= 0 or num_experts_per_tok <= 0):
+        raise SystemExit("Mixtral export requires num_local_experts and num_experts_per_tok")
+
+    # Gemma2 arch knobs
+    rms_norm_style = 1 if is_gemma2 else 0
+    hidden_act = 0
+    if is_gemma2:
+        act = str(getattr(cfg, "hidden_activation", "") or "").lower()
+        if "gelu" in act:
+            hidden_act = 1
+        else:
+            hidden_act = 1  # Gemma2 default is gelu_pytorch_tanh
+    query_pre_attn_scalar = float(getattr(cfg, "query_pre_attn_scalar", 0) or 0) if is_gemma2 else 0.0
+    attn_logit_softcap = float(getattr(cfg, "attn_logit_softcapping", 0) or 0) if is_gemma2 else 0.0
+    final_logit_softcap = float(getattr(cfg, "final_logit_softcapping", 0) or 0) if is_gemma2 else 0.0
+    embed_scale = float(dim) ** 0.5 if is_gemma2 else 1.0
+    sliding_window = int(getattr(cfg, "sliding_window", 0) or 0)
+    layer_types = list(getattr(cfg, "layer_types", None) or [])
+    layer_is_sliding: list[int] = []
+    if is_gemma2 and sliding_window > 0:
+        if layer_types:
+            layer_is_sliding = [1 if t == "sliding_attention" else 0 for t in layer_types[:n_layers]]
+        else:
+            # HF default: even layers sliding, odd full
+            layer_is_sliding = [1 if (i % 2 == 0) else 0 for i in range(n_layers)]
+    has_post_norms = bool(is_gemma2)
 
     layers = []
     for i in range(n_layers):
         if is_phi3:
             layer = _split_phi3_layer_weights(state, i, dim, q_dim, kv_dim, ffn_dim)
+        elif is_gemma2:
+            layer = _split_gemma2_layer_weights(state, i, dim, q_dim, kv_dim, ffn_dim)
+        elif is_mixtral:
+            layer = _split_mixtral_layer_weights(state, i, dim, q_dim, kv_dim, ffn_dim, num_experts)
         else:
             layer = _split_llama_like_layer_weights(
                 state, i, dim, q_dim, kv_dim, ffn_dim, has_qkv_bias
@@ -471,7 +641,7 @@ def export_hf(
             raise ValueError(f"layer {i} wq shape {layers[-1]['wq'].shape} expected {(dim, q_dim)}")
         if layers[-1]["wk"].shape != (dim, kv_dim):
             raise ValueError(f"layer {i} wk shape {layers[-1]['wk'].shape} expected {(dim, kv_dim)}")
-        if layers[-1]["w_gate"].shape != (dim, ffn_dim):
+        if not is_mixtral and layers[-1]["w_gate"].shape != (dim, ffn_dim):
             raise ValueError(
                 f"layer {i} w_gate shape {layers[-1]['w_gate'].shape} expected {(dim, ffn_dim)}"
             )
@@ -507,6 +677,9 @@ def export_hf(
     add_dummy = False if backend_id == BACKEND_GPT2_BYTE_BPE else _infer_add_dummy_prefix(
         tokenizer, vocab, merges, scores, backend_id
     )
+    # Gemma SPM-style BPE: HF encode("hello") keeps bare "hello" without dummy ▁ prefix.
+    if "gemma" in tok_class:
+        add_dummy = False
     raw_bos = getattr(tokenizer, "bos_token_id", None)
     if raw_bos is None:
         raw_bos = getattr(cfg, "bos_token_id", None)
@@ -577,6 +750,18 @@ def export_hf(
         rope_yarn_truncate=rope_yarn_truncate,
         rope_long_factor=rope_long_factor,
         rope_short_factor=rope_short_factor,
+        head_dim_explicit=head_dim_explicit,
+        rms_norm_style=rms_norm_style,
+        hidden_act=hidden_act,
+        query_pre_attn_scalar=query_pre_attn_scalar,
+        attn_logit_softcap=attn_logit_softcap,
+        final_logit_softcap=final_logit_softcap,
+        embed_scale=embed_scale,
+        sliding_window=sliding_window if is_gemma2 else 0,
+        has_post_norms=has_post_norms,
+        num_experts=num_experts,
+        num_experts_per_tok=num_experts_per_tok,
+        layer_is_sliding=layer_is_sliding,
     )
     write_tokenizer(
         tok_out,
@@ -630,6 +815,18 @@ def export_hf(
         "rope_beta_fast": rope_beta_fast,
         "rope_beta_slow": rope_beta_slow,
         "rope_attention_factor": rope_attention_factor,
+        "head_dim": head_dim,
+        "rms_norm_style": "gemma" if rms_norm_style == 1 else "llama",
+        "hidden_act": "gelu_tanh" if hidden_act == 1 else "silu",
+        "query_pre_attn_scalar": query_pre_attn_scalar,
+        "attn_logit_softcap": attn_logit_softcap,
+        "final_logit_softcap": final_logit_softcap,
+        "embed_scale": embed_scale,
+        "sliding_window": sliding_window if is_gemma2 else 0,
+        "has_post_norms": has_post_norms,
+        "num_experts": num_experts,
+        "num_experts_per_tok": num_experts_per_tok,
+        "layer_is_sliding": layer_is_sliding,
     }
     meta_path = meta_out or model_out.with_suffix(".meta.json")
     write_meta(meta_path, meta)
@@ -639,10 +836,11 @@ def export_hf(
     hf_ids = tokenizer.encode(probe, add_special_tokens=True)
     print(
         f"exported HF {model_id} -> {model_out}, {tok_out}, {meta_path}\n"
-        f"  arch={primary_arch} phi3_fused={int(is_phi3)} backend={backend_name} "
+        f"  arch={primary_arch} phi3_fused={int(is_phi3)} gemma2={int(is_gemma2)} "
+        f"mixtral={int(is_mixtral)} backend={backend_name} "
         f"rope_theta={rope_theta} rope_layout=half has_qkv_bias={int(has_qkv_bias)} "
         f"space_marker={space_marker!r} add_dummy_prefix={add_dummy} "
-        f"vocab={vocab_size} layers={n_layers} stop_ids={stop_ids}\n"
+        f"vocab={vocab_size} layers={n_layers} experts={num_experts} stop_ids={stop_ids}\n"
         f"  hf_encode({probe!r})={hf_ids}"
     )
     return meta

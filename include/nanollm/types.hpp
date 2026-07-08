@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
@@ -194,7 +195,19 @@ struct RopeScaling {
     std::vector<f32> short_factor;
 };
 
-// Llama-style model hyperparameters. Populated in later phases when loading weights.
+// RMSNorm weight application: Llama is x*w; Gemma/Gemma2 is x*(1+w).
+enum class RmsNormStyle : std::uint8_t {
+    Llama = 0,
+    Gemma = 1,
+};
+
+// Hidden activation for gated MLP.
+enum class HiddenAct : std::uint8_t {
+    Silu = 0,      // SwiGLU (Llama/Mistral/Mixtral)
+    GeluTanh = 1,  // GeGLU with tanh approx (Gemma2 gelu_pytorch_tanh)
+};
+
+// Llama-style model hyperparameters (+ Gemma2 / Mixtral extensions in format v7).
 struct ModelConfig {
     index_t dim = 0;
     index_t n_layers = 0;
@@ -214,15 +227,42 @@ struct ModelConfig {
     bool has_qkv_bias = false;
     RopeScaling rope_scaling{};
 
+    // v7: optional explicit head_dim (Gemma2 may have head_dim != dim/n_heads).
+    index_t head_dim_explicit = 0;  // 0 => dim/n_heads
+    RmsNormStyle rms_norm_style = RmsNormStyle::Llama;
+    HiddenAct hidden_act = HiddenAct::Silu;
+    // Attention score scale denominator: 0 => head_dim; Gemma2 uses query_pre_attn_scalar.
+    f32 query_pre_attn_scalar = 0.0f;
+    // Softcapping (0 = disabled). Gemma2: attn ~50, final logits ~30.
+    f32 attn_logit_softcap = 0.0f;
+    f32 final_logit_softcap = 0.0f;
+    // Token embedding multiplier (Gemma2: sqrt(hidden_size)).
+    f32 embed_scale = 1.0f;
+    // Sliding window size (0 = full attention only). Per-layer mask via layer_is_sliding.
+    index_t sliding_window = 0;
+    // Size n_layers; 1 = sliding_attention layer, 0 = full. Empty => all full.
+    std::vector<std::uint8_t> layer_is_sliding;
+    // Gemma2: extra post-attention and post-FFN RMSNorms on residual branch.
+    bool has_post_norms = false;
+    // Mixtral MoE (0 experts = dense SwiGLU/GeGLU).
+    index_t num_experts = 0;
+    index_t num_experts_per_tok = 0;
+
     index_t head_dim() const {
+        if (head_dim_explicit > 0) {
+            return head_dim_explicit;
+        }
         if (n_heads <= 0) {
             throw ValueError("n_heads must be positive");
         }
         if (dim % n_heads != 0) {
-            throw ValueError("dim must be divisible by n_heads");
+            throw ValueError("dim must be divisible by n_heads when head_dim is not set");
         }
         return dim / n_heads;
     }
+
+    index_t q_dim() const { return n_heads * head_dim(); }
+    index_t kv_dim() const { return n_kv_heads * head_dim(); }
 
     index_t kv_head_groups() const {
         if (n_kv_heads <= 0) {
@@ -232,6 +272,22 @@ struct ModelConfig {
             throw ValueError("n_heads must be divisible by n_kv_heads (GQA)");
         }
         return n_heads / n_kv_heads;
+    }
+
+    f32 attention_scale() const {
+        const f32 denom = query_pre_attn_scalar > 0.0f ? query_pre_attn_scalar
+                                                       : static_cast<f32>(head_dim());
+        return 1.0f / std::sqrt(denom);
+    }
+
+    bool layer_uses_sliding(index_t layer) const {
+        if (sliding_window <= 0 || layer_is_sliding.empty()) {
+            return false;
+        }
+        if (layer < 0 || static_cast<std::size_t>(layer) >= layer_is_sliding.size()) {
+            return false;
+        }
+        return layer_is_sliding[static_cast<std::size_t>(layer)] != 0;
     }
 };
 

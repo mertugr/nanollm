@@ -12,7 +12,7 @@ namespace nanollm {
 // Weight layout convention: matrices are stored [in_features, out_features] so
 // activations use row-vector matmul: y = x @ W.
 struct TransformerLayerWeights {
-    Tensor attn_norm;  // [dim]
+    Tensor attn_norm;  // [dim] pre-attn (input_layernorm)
     Tensor wq;         // [dim, n_heads * head_dim]
     Tensor wk;         // [dim, n_kv_heads * head_dim]
     Tensor wv;         // [dim, n_kv_heads * head_dim]
@@ -20,10 +20,17 @@ struct TransformerLayerWeights {
     Tensor bk;         // [n_kv_heads * head_dim]
     Tensor bv;         // [n_kv_heads * head_dim]
     Tensor wo;         // [n_heads * head_dim, dim]
-    Tensor ffn_norm;   // [dim]
-    Tensor w_gate;     // [dim, ffn_dim]
+    Tensor post_attn_norm;  // [dim] Gemma2 post_attention_layernorm (empty if unused)
+    Tensor ffn_norm;   // [dim] pre-ffn (post_attention for Llama; pre_feedforward for Gemma2)
+    Tensor w_gate;     // [dim, ffn_dim] dense MLP (empty if MoE)
     Tensor w_up;       // [dim, ffn_dim]
     Tensor w_down;     // [ffn_dim, dim]
+    Tensor post_ffn_norm;  // [dim] Gemma2 post_feedforward_layernorm (empty if unused)
+    // Mixtral MoE (when config.num_experts > 0):
+    Tensor moe_router;                  // [dim, num_experts]
+    std::vector<Tensor> expert_w_gate;  // E x [dim, ffn_dim]
+    std::vector<Tensor> expert_w_up;
+    std::vector<Tensor> expert_w_down;
 
     void validate(const ModelConfig& config) const;
 };

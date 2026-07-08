@@ -373,7 +373,7 @@ Tensor matmul(const Tensor& a, const Tensor& b) {
     return out;
 }
 
-void rmsnorm(const Tensor& x, const Tensor& weight, Tensor& out, f32 eps) {
+void rmsnorm(const Tensor& x, const Tensor& weight, Tensor& out, f32 eps, RmsNormStyle style) {
     if (weight.ndim() != 1) {
         throw ShapeError("rmsnorm weight must be rank-1");
     }
@@ -392,6 +392,7 @@ void rmsnorm(const Tensor& x, const Tensor& weight, Tensor& out, f32 eps) {
     f32* o = out.data();
     const f32* in = x_c.data();
     const f32* w = w_c.data();
+    const bool gemma = style == RmsNormStyle::Gemma;
 
     for (index_t r = 0; r < rows; ++r) {
         const f32* row = in + r * cols;
@@ -402,14 +403,15 @@ void rmsnorm(const Tensor& x, const Tensor& weight, Tensor& out, f32 eps) {
         }
         const f32 scale = 1.0f / std::sqrt(sum_sq / static_cast<f32>(cols) + eps);
         for (index_t c = 0; c < cols; ++c) {
-            out_row[c] = row[c] * scale * w[c];
+            const f32 ww = gemma ? (1.0f + w[c]) : w[c];
+            out_row[c] = row[c] * scale * ww;
         }
     }
 }
 
-Tensor rmsnorm(const Tensor& x, const Tensor& weight, f32 eps) {
+Tensor rmsnorm(const Tensor& x, const Tensor& weight, f32 eps, RmsNormStyle style) {
     Tensor out;
-    rmsnorm(x, weight, out, eps);
+    rmsnorm(x, weight, out, eps, style);
     return out;
 }
 
@@ -470,6 +472,49 @@ Tensor silu(const Tensor& x) {
 
 void silu_inplace(Tensor& x) { silu(x, x); }
 
+namespace {
+inline f32 gelu_tanh_scalar(f32 x) {
+    // HF gelu_pytorch_tanh / GELUTanh
+    constexpr f32 k0 = 0.7978845608028654f;  // sqrt(2/pi)
+    constexpr f32 k1 = 0.044715f;
+    const f32 x3 = x * x * x;
+    return 0.5f * x * (1.0f + std::tanh(k0 * (x + k1 * x3)));
+}
+}  // namespace
+
+void gelu_tanh(const Tensor& x, Tensor& out) {
+    ensure_out_shape(out, x.shape());
+    if (x.is_contiguous() && out.is_contiguous()) {
+        apply_unary_contiguous(x, out, gelu_tanh_scalar);
+        return;
+    }
+    const auto values = x.to_vector();
+    Tensor tmp = Tensor::from_vector(x.shape(), values);
+    apply_unary_contiguous(tmp, tmp, gelu_tanh_scalar);
+    out.copy_from(tmp);
+}
+
+Tensor gelu_tanh(const Tensor& x) {
+    Tensor out;
+    gelu_tanh(x, out);
+    return out;
+}
+
+void softcap_inplace(Tensor& x, f32 cap) {
+    if (!(cap > 0.0f) || x.empty()) {
+        return;
+    }
+    Tensor cont = x.is_contiguous() ? x : x.contiguous();
+    f32* d = cont.data();
+    const index_t n = cont.numel();
+    const f32 inv = 1.0f / cap;
+    for (index_t i = 0; i < n; ++i) {
+        d[i] = cap * std::tanh(d[i] * inv);
+    }
+    if (!x.is_contiguous()) {
+        x.copy_from(cont);
+    }
+}
 
 void compute_rope_inv_freq(f32* inv_freq,
                            index_t head_dim,
