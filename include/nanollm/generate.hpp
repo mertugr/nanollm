@@ -19,17 +19,31 @@ struct GenerateConfig {
     // Speculative decoding: draft proposes up to `speculative_gamma` tokens per step.
     // 0 disables (standard autoregressive decode).
     index_t speculative_gamma = 0;
+    // If true (default), reset KV before prefill. If false, append-prefill at cache.seq_len()
+    // (true multi-turn KV: pass only *new* tokens for this turn).
+    bool reset_cache = true;
 };
 
 struct GenerateResult {
-    std::vector<index_t> token_ids;
+    std::vector<index_t> token_ids;  // this-call prompt tokens + generated
     std::string text;
-    index_t prompt_tokens = 0;
+    index_t prompt_tokens = 0;       // prefill tokens this call
     index_t generated_tokens = 0;
     // Speculative stats (0 when not used).
     index_t draft_proposed = 0;
     index_t draft_accepted = 0;
+    // Multi-turn KV: positions prefilled from existing cache (skipped recompute).
+    index_t cache_prefix_tokens = 0;
 };
+
+// Longest common prefix length of two token sequences.
+index_t token_lcp_len(const std::vector<index_t>& a, const std::vector<index_t>& b);
+
+// Align model KV to `prompt_tokens`: rewind if needed, prefill only the suffix past seq_len.
+// On return, cache.seq_len() == prompt_tokens.size() and last_logits is after the last prompt token.
+// Returns logits after prefill (clone).
+Tensor prefill_prompt_tokens(LlamaModel& model, const std::vector<index_t>& prompt_tokens,
+                             bool reset_cache);
 
 // Autoregressive generation from a text prompt.
 GenerateResult generate_text(LlamaModel& model,

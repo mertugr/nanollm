@@ -69,6 +69,7 @@ if(NANOLLM_BUILD_TESTS)
         tests/test_runtime_contracts.cpp
         tests/test_quant.cpp
         tests/test_arch_gemma_mixtral.cpp
+        tests/test_p0_correctness.cpp
     )
     target_link_libraries(nanollm_tests PRIVATE nanollm)
     target_include_directories(nanollm_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)

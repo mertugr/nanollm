@@ -35,6 +35,7 @@ void print_usage(const char* argv0) {
         << "  --stop-ids 1,2,3         extra/override stop token ids\n"
         << "  --allow-approx-chat      allow C++ chatml/llama3 formatters when HF jinja exists\n"
         << "  --no-history             interactive: do not accumulate multi-turn history\n"
+        << "  --reencode-history       interactive: full re-prefill each turn (no KV reuse)\n"
         << "\nSpeculative decoding:\n"
         << "  --draft-model <file>     smaller draft model (same vocab as --model)\n"
         << "  --spec-gamma <N>         draft tokens per step (default 4)\n"
@@ -279,6 +280,7 @@ int cmd_chat(int argc, char** argv) {
     const bool allow_approx = has_flag(argc, argv, "--allow-approx-chat");
     const bool interactive = has_flag(argc, argv, "--interactive") || has_flag(argc, argv, "-i");
     const bool no_history = has_flag(argc, argv, "--no-history");
+    const bool reencode_history = has_flag(argc, argv, "--reencode-history");
     std::string family = resolve_chat_family(argc, argv, meta_peek);
 
     // Phi-3 and other full-jinja models: refuse approximate formatters unless allowed.
@@ -311,42 +313,140 @@ int cmd_chat(int argc, char** argv) {
     const std::string system = resolve_system(get_arg(argc, argv, "--system", ""));
 
     if (interactive) {
+        const bool kv_multiturn = !no_history && !reencode_history;
         std::cerr << "nanollm interactive chat (family=" << family
-                  << (no_history ? ", no-history" : ", multi-turn history")
+                  << (no_history ? ", no-history"
+                                 : (kv_multiturn ? ", multi-turn KV" : ", multi-turn reencode"))
                   << "). Empty line or Ctrl-D to exit.\n";
         std::vector<nanollm::ChatMessage> history;
         if (!system.empty()) {
             history.push_back({"system", system});
         }
+        // Token stream currently resident in model KV (true multi-turn path).
+        std::vector<nanollm::index_t> session_tokens;
+        bool first_turn = true;
         std::string line;
         while (true) {
             std::cerr << "user> " << std::flush;
             if (!std::getline(std::cin, line)) break;
             if (line.empty()) break;
 
-            std::vector<nanollm::ChatMessage> messages;
-            if (no_history) {
-                if (!system.empty()) messages.push_back({"system", system});
-                messages.push_back({"user", line});
-            } else {
-                history.push_back({"user", line});
-                messages = history;
-            }
-            const std::string prompt = nanollm::format_chat(family, messages);
             std::cerr << "assistant> " << std::flush;
-            // Each turn is a full prefill+decode with reset_cache inside generate_tokens.
-            // History is textual (re-encoded), not a persistent KV multi-turn session.
             try {
-                const auto result = run_generate_on_session(session, prompt, /*print_stats=*/false);
-                if (!no_history) {
+                if (kv_multiturn) {
+                    // Append-only: encode only the new turn text so KV stays warm.
+                    std::string delta;
+                    if (first_turn) {
+                        delta += nanollm::format_chat_system_prefix(family, system);
+                        first_turn = false;
+                    } else {
+                        // Close previous assistant if generation did not emit a stop token.
+                        if (!session_tokens.empty()) {
+                            const auto last = session_tokens.back();
+                            const bool closed = session.tokenizer.is_special(last) ||
+                                                (std::find(session.cfg.stop_token_ids.begin(),
+                                                           session.cfg.stop_token_ids.end(),
+                                                           last) != session.cfg.stop_token_ids.end()) ||
+                                                last == session.tokenizer.eos_id();
+                            if (!closed) {
+                                delta += nanollm::format_chat_assistant_close(family);
+                            }
+                        }
+                    }
+                    delta += nanollm::format_chat_user_turn(family, line);
+                    // BOS only for first encode when runtime wants it (llama3 embeds BOS in text).
+                    const bool add_bos =
+                        session_tokens.empty() && session.cfg.add_bos && family != "llama3";
+                    auto new_ids = session.tokenizer.encode(delta, add_bos, /*add_eos=*/false);
+                    if (new_ids.empty()) {
+                        throw std::runtime_error("empty tokenization for chat turn");
+                    }
+                    const auto ctx = session.model.config().context_len;
+                    if (static_cast<nanollm::index_t>(session_tokens.size() + new_ids.size()) +
+                            session.cfg.max_new_tokens >
+                        ctx) {
+                        throw std::runtime_error(
+                            "context full for multi-turn KV; restart chat or use --reencode-history");
+                    }
+
+                    nanollm::GenerateConfig gcfg = session.cfg;
+                    gcfg.reset_cache = session_tokens.empty();  // first turn full prefill
+                    // Subsequent turns: append prefill at cache.seq_len().
+                    if (!session_tokens.empty()) {
+                        // Ensure cache matches session_tokens length.
+                        if (session.model.cache().seq_len() !=
+                            static_cast<nanollm::index_t>(session_tokens.size())) {
+                            // Recover by full re-prefill of session_tokens + new_ids.
+                            session.model.reset_cache();
+                            std::vector<nanollm::index_t> all = session_tokens;
+                            all.insert(all.end(), new_ids.begin(), new_ids.end());
+                            gcfg.reset_cache = true;
+                            auto result = nanollm::generate_tokens(
+                                session.model, all, session.tokenizer.eos_id(), gcfg,
+                                [&](nanollm::index_t tok) {
+                                    if (session.tokenizer.is_special(tok)) return;
+                                    const auto piece =
+                                        session.tokenizer.decode({tok}, /*skip_special=*/false);
+                                    if (!piece.empty()) std::cout << piece << std::flush;
+                                });
+                            // Rebuild session from all prompt + gen
+                            session_tokens = all;
+                            for (nanollm::index_t i = 0; i < result.generated_tokens; ++i) {
+                                session_tokens.push_back(
+                                    result.token_ids[static_cast<std::size_t>(
+                                        result.prompt_tokens + i)]);
+                            }
+                            const std::string reply =
+                                nanollm::decode_generated_text(session.tokenizer, result);
+                            history.push_back({"user", line});
+                            history.push_back({"assistant", reply});
+                            std::cout << "\n";
+                            continue;
+                        }
+                        gcfg.reset_cache = false;
+                    }
+
+                    auto result = nanollm::generate_tokens(
+                        session.model, new_ids, session.tokenizer.eos_id(), gcfg,
+                        [&](nanollm::index_t tok) {
+                            if (session.tokenizer.is_special(tok)) return;
+                            const auto piece =
+                                session.tokenizer.decode({tok}, /*skip_special=*/false);
+                            if (!piece.empty()) std::cout << piece << std::flush;
+                        });
+                    session_tokens.insert(session_tokens.end(), new_ids.begin(), new_ids.end());
+                    for (nanollm::index_t i = 0; i < result.generated_tokens; ++i) {
+                        session_tokens.push_back(result.token_ids[static_cast<std::size_t>(
+                            result.prompt_tokens + i)]);
+                    }
                     const std::string reply =
                         nanollm::decode_generated_text(session.tokenizer, result);
+                    history.push_back({"user", line});
                     history.push_back({"assistant", reply});
+                    std::cout << "\n";
+                } else {
+                    // Full text history re-encode (+ optional reset each turn).
+                    std::vector<nanollm::ChatMessage> messages;
+                    if (no_history) {
+                        if (!system.empty()) messages.push_back({"system", system});
+                        messages.push_back({"user", line});
+                        session.model.reset_cache();
+                    } else {
+                        history.push_back({"user", line});
+                        messages = history;
+                    }
+                    const std::string prompt = nanollm::format_chat(family, messages);
+                    const auto result =
+                        run_generate_on_session(session, prompt, /*print_stats=*/false);
+                    if (!no_history) {
+                        const std::string reply =
+                            nanollm::decode_generated_text(session.tokenizer, result);
+                        history.push_back({"assistant", reply});
+                    }
                 }
             } catch (const std::exception& ex) {
                 std::cerr << "\nerror: " << ex.what()
-                          << " (try --no-history, shorter turns, or a larger context model)\n";
-                // Drop the user turn we just appended so the next prompt can recover.
+                          << " (try --no-history, --reencode-history, or a larger context)\n";
                 if (!no_history && !history.empty() && history.back().role == "user") {
                     history.pop_back();
                 }

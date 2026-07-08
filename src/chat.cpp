@@ -85,4 +85,69 @@ std::string format_chat(const std::string& family, const std::vector<ChatMessage
     throw ValueError("unknown chat family: " + family);
 }
 
+std::string format_chat_system_prefix(const std::string& family, const std::string& system) {
+    if (system.empty()) {
+        if (family == "llama3") {
+            return "<|begin_of_text|>";
+        }
+        return {};
+    }
+    if (family == "raw") {
+        return system + "\n";
+    }
+    if (family == "llama3") {
+        return "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n" + system +
+               "<|eot_id|>";
+    }
+    if (family == "tinyllama") {
+        return "<|system|>\n" + system + "</s>\n";
+    }
+    if (family == "chatml") {
+        return "<|im_start|>system\n" + system + "<|im_end|>\n";
+    }
+    if (family == "hf_jinja") {
+        throw ValueError("hf_jinja does not support incremental chat helpers");
+    }
+    throw ValueError("unknown chat family: " + family);
+}
+
+std::string format_chat_user_turn(const std::string& family, const std::string& user) {
+    if (family == "raw") {
+        return user;
+    }
+    if (family == "llama3") {
+        return "<|start_header_id|>user<|end_header_id|>\n\n" + user +
+               "<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n";
+    }
+    if (family == "tinyllama") {
+        return "<|user|>\n" + user + "</s>\n<|assistant|>\n";
+    }
+    if (family == "chatml") {
+        return "<|im_start|>user\n" + user + "<|im_end|>\n<|im_start|>assistant\n";
+    }
+    if (family == "hf_jinja") {
+        throw ValueError("hf_jinja does not support incremental chat helpers");
+    }
+    throw ValueError("unknown chat family: " + family);
+}
+
+std::string format_chat_assistant_close(const std::string& family) {
+    if (family == "raw") {
+        return "\n";
+    }
+    if (family == "llama3") {
+        return "<|eot_id|>";
+    }
+    if (family == "tinyllama") {
+        return "</s>\n";
+    }
+    if (family == "chatml") {
+        return "<|im_end|>\n";
+    }
+    if (family == "hf_jinja") {
+        throw ValueError("hf_jinja does not support incremental chat helpers");
+    }
+    throw ValueError("unknown chat family: " + family);
+}
+
 }  // namespace nanollm
