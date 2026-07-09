@@ -8,6 +8,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(NANOLLM_BUILD_TESTS "Build nanollm unit tests" ON)
 option(NANOLLM_BUILD_CLI "Build nanollm CLI binary" ON)
+option(NANOLLM_INSTALL "Generate install/export rules" ON)
 
 add_library(nanollm
     src/tensor.cpp
@@ -77,4 +78,48 @@ if(NANOLLM_BUILD_TESTS)
         target_compile_options(nanollm_tests PRIVATE -Wall -Wextra -Wpedantic)
     endif()
     add_test(NAME nanollm_tests COMMAND nanollm_tests)
+endif()
+
+if(NANOLLM_INSTALL)
+    include(GNUInstallDirs)
+    include(CMakePackageConfigHelpers)
+
+    install(TARGETS nanollm
+        EXPORT nanollmTargets
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+        INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+    )
+    install(DIRECTORY include/nanollm
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+    )
+    if(NANOLLM_BUILD_CLI)
+        install(TARGETS nanollm_cli
+            EXPORT nanollmTargets
+            RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+        )
+    endif()
+
+    install(EXPORT nanollmTargets
+        FILE nanollmTargets.cmake
+        NAMESPACE nanollm::
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/nanollm
+    )
+
+    configure_package_config_file(
+        ${CMAKE_CURRENT_SOURCE_DIR}/cmake/nanollmConfig.cmake.in
+        ${CMAKE_CURRENT_BINARY_DIR}/nanollmConfig.cmake
+        INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/nanollm
+    )
+    write_basic_package_version_file(
+        ${CMAKE_CURRENT_BINARY_DIR}/nanollmConfigVersion.cmake
+        VERSION ${PROJECT_VERSION}
+        COMPATIBILITY SameMajorVersion
+    )
+    install(FILES
+        ${CMAKE_CURRENT_BINARY_DIR}/nanollmConfig.cmake
+        ${CMAKE_CURRENT_BINARY_DIR}/nanollmConfigVersion.cmake
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/nanollm
+    )
 endif()
