@@ -274,4 +274,4 @@ For arbitrary HF jinja templates use `hf_render_chat.py`.
 
 ## License
 
-TBD
+MIT — see [LICENSE](LICENSE).
