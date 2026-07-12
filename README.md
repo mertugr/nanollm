@@ -1,7 +1,12 @@
 # nanollm
 
+**Version:** `0.4.0` · **License:** MIT · **C++17** · pure in-tree runtime (no ML deps)  
+**Compatibility:** [COMPATIBILITY.md](COMPATIBILITY.md) (formats, stack consumers)
+
 From-scratch Llama-style LLM inference engine in modern C++17.
 No external ML or math libraries at runtime — tensors, ops, attention, KV cache, tokenizer, model I/O, sampling, and decode are implemented in-tree.
+
+**Stack:** used by [nanorag](https://github.com/mertugr/nanorag) (≥ nanollm **0.4.0**) for optional grounded generate; works standalone for CLI/export/parity.
 
 ## Status
 
@@ -275,3 +280,5 @@ For arbitrary HF jinja templates use `hf_render_chat.py`.
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+Format versions, package consumers, and stack matrix: [COMPATIBILITY.md](COMPATIBILITY.md).
