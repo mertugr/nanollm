@@ -553,71 +553,38 @@ std::vector<std::string> Tokenizer::bpe_merge_ranks(std::vector<std::string> sym
 }
 
 std::vector<index_t> Tokenizer::encode_gpt2_byte_bpe(const std::string& text) const {
-    // special_pieces_ is longest-first, built once in rebuild_specials (C-8).
-    const auto& specials = special_pieces_;
-
+    // Specials are scanned once in encode() for all backends (#44). This method
+    // only tokenizes a non-special span.
     std::vector<index_t> ids;
-    std::size_t cursor = 0;
-    while (cursor < text.size()) {
-        bool ate_special = false;
-        for (const auto& sp : specials) {
-            const auto& piece = sp.first;
-            if (cursor + piece.size() <= text.size() &&
-                text.compare(cursor, piece.size(), piece) == 0) {
-                ids.push_back(sp.second);
-                cursor += piece.size();
-                ate_special = true;
-                break;
-            }
-        }
-        if (ate_special) continue;
-
-        std::size_t end = cursor + 1;
-        while (end < text.size()) {
-            bool at_special = false;
-            for (const auto& sp : specials) {
-                if (end + sp.first.size() <= text.size() &&
-                    text.compare(end, sp.first.size(), sp.first) == 0) {
-                    at_special = true;
+    for (const auto& pretok : gpt2_pretokenize(text)) {
+        const std::string mapped = utf8_bytes_to_gpt2_unicode(pretok);
+        std::vector<std::string> symbols;
+        for (std::size_t i = 0; i < mapped.size();) {
+            bool matched = false;
+            for (std::size_t len = std::min<std::size_t>(3, mapped.size() - i); len >= 1; --len) {
+                const std::string sub = mapped.substr(i, len);
+                if (gpt2_tables().decode.find(sub) != gpt2_tables().decode.end()) {
+                    symbols.push_back(sub);
+                    i += len;
+                    matched = true;
                     break;
                 }
             }
-            if (at_special) break;
-            ++end;
-        }
-        const std::string span = text.substr(cursor, end - cursor);
-        cursor = end;
-
-        for (const auto& pretok : gpt2_pretokenize(span)) {
-            const std::string mapped = utf8_bytes_to_gpt2_unicode(pretok);
-            std::vector<std::string> symbols;
-            for (std::size_t i = 0; i < mapped.size();) {
-                bool matched = false;
-                for (std::size_t len = std::min<std::size_t>(3, mapped.size() - i); len >= 1; --len) {
-                    const std::string sub = mapped.substr(i, len);
-                    if (gpt2_tables().decode.find(sub) != gpt2_tables().decode.end()) {
-                        symbols.push_back(sub);
-                        i += len;
-                        matched = true;
-                        break;
-                    }
-                }
-                if (!matched) {
-                    symbols.push_back(mapped.substr(i, 1));
-                    ++i;
-                }
+            if (!matched) {
+                symbols.push_back(mapped.substr(i, 1));
+                ++i;
             }
-            auto merged = bpe_merge_ranks(std::move(symbols));
-            for (const auto& piece : merged) {
-                const auto it = token_to_id_.find(piece);
-                if (it != token_to_id_.end()) {
-                    ids.push_back(it->second);
-                } else {
-                    for (char ch : piece) {
-                        const std::string bt = byte_token(static_cast<unsigned char>(ch));
-                        const auto bit = token_to_id_.find(bt);
-                        ids.push_back(bit != token_to_id_.end() ? bit->second : unk_id_);
-                    }
+        }
+        auto merged = bpe_merge_ranks(std::move(symbols));
+        for (const auto& piece : merged) {
+            const auto it = token_to_id_.find(piece);
+            if (it != token_to_id_.end()) {
+                ids.push_back(it->second);
+            } else {
+                for (char ch : piece) {
+                    const std::string bt = byte_token(static_cast<unsigned char>(ch));
+                    const auto bit = token_to_id_.find(bt);
+                    ids.push_back(bit != token_to_id_.end() ? bit->second : unk_id_);
                 }
             }
         }
@@ -699,22 +666,59 @@ std::vector<index_t> Tokenizer::encode(const std::string& text, bool add_bos, bo
     std::vector<index_t> ids;
     if (add_bos) ids.push_back(bos_id_);
 
-    if (backend_ == TokenizerBackend::Gpt2ByteBpe) {
-        auto part = encode_gpt2_byte_bpe(text);
-        ids.insert(ids.end(), part.begin(), part.end());
-    } else if (backend_ == TokenizerBackend::ScoreBpe) {
-        auto part = encode_score_bpe(text);
-        ids.insert(ids.end(), part.begin(), part.end());
-    } else {
-        std::string marked;
-        marked.reserve(text.size() * 2 + space_marker_.size());
-        if (add_dummy_prefix_ && !text.empty()) marked += space_marker_;
-        for (char ch : text) {
-            if (ch == ' ') marked += space_marker_;
-            else marked.push_back(ch);
+    // Atomic longest-first special matching for ALL backends (#44).
+    // special_pieces_ is longest-first, built once in rebuild_specials (C-8).
+    auto encode_span = [&](const std::string& span) {
+        if (span.empty()) return;
+        if (backend_ == TokenizerBackend::Gpt2ByteBpe) {
+            auto part = encode_gpt2_byte_bpe(span);
+            ids.insert(ids.end(), part.begin(), part.end());
+        } else if (backend_ == TokenizerBackend::ScoreBpe) {
+            auto part = encode_score_bpe(span);
+            ids.insert(ids.end(), part.begin(), part.end());
+        } else {
+            std::string marked;
+            marked.reserve(span.size() * 2 + space_marker_.size());
+            if (add_dummy_prefix_ && !span.empty()) marked += space_marker_;
+            for (char ch : span) {
+                if (ch == ' ') marked += space_marker_;
+                else marked.push_back(ch);
+            }
+            const auto symbols = bpe_merge_ranks(split_to_symbols(marked));
+            for (const auto& symbol : symbols) append_piece_ids(symbol, ids);
         }
-        const auto symbols = bpe_merge_ranks(split_to_symbols(marked));
-        for (const auto& symbol : symbols) append_piece_ids(symbol, ids);
+    };
+
+    std::size_t cursor = 0;
+    while (cursor < text.size()) {
+        bool ate_special = false;
+        for (const auto& sp : special_pieces_) {
+            const auto& piece = sp.first;
+            if (cursor + piece.size() <= text.size() &&
+                text.compare(cursor, piece.size(), piece) == 0) {
+                ids.push_back(sp.second);
+                cursor += piece.size();
+                ate_special = true;
+                break;
+            }
+        }
+        if (ate_special) continue;
+
+        std::size_t end = cursor + 1;
+        while (end < text.size()) {
+            bool at_special = false;
+            for (const auto& sp : special_pieces_) {
+                if (end + sp.first.size() <= text.size() &&
+                    text.compare(end, sp.first.size(), sp.first) == 0) {
+                    at_special = true;
+                    break;
+                }
+            }
+            if (at_special) break;
+            ++end;
+        }
+        encode_span(text.substr(cursor, end - cursor));
+        cursor = end;
     }
 
     if (add_eos) ids.push_back(eos_id_);
