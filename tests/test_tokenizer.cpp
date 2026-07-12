@@ -229,3 +229,103 @@ NANOLLM_TEST(tokenizer_v4_roundtrip_preserves_special_set) {
     EXPECT_TRUE(loaded.is_special(loaded.eos_id()));
     std::filesystem::remove(path);
 }
+
+// --- #44: atomic special matching on ScoreBpe / MergeLiteral (not only GPT-2) ---
+
+namespace {
+
+Tokenizer make_score_bpe_with_chat_specials() {
+    TokenizerData data;
+    data.vocab = {
+        "<unk>", "<s>", "</s>",
+        "<|user|>", "<|im_start|>", "<|system|>",
+        "a", "b", "c", " ", "ab",
+    };
+    data.scores.assign(data.vocab.size(), -10.0f);
+    // Prefer merge of a+b so non-special text still BPE-merges.
+    data.scores[10] = 1.0f;  // "ab"
+    data.bos_id = 1;
+    data.eos_id = 2;
+    data.unk_id = 0;
+    data.add_dummy_prefix = false;
+    data.backend = TokenizerBackend::ScoreBpe;
+    data.backend_explicit = true;
+    return Tokenizer::from_data(std::move(data));
+}
+
+Tokenizer make_merge_literal_with_chat_specials() {
+    TokenizerData data;
+    data.vocab = {
+        "<unk>", "<s>", "</s>",
+        "<|user|>", "<|im_start|>", "<|system|>",
+        "a", "b", "c", std::string(kSpaceMarkerGpt2), "ab",
+    };
+    data.merges = {{"a", "b"}};
+    data.bos_id = 1;
+    data.eos_id = 2;
+    data.unk_id = 0;
+    data.add_dummy_prefix = false;
+    data.backend = TokenizerBackend::MergeLiteral;
+    data.backend_explicit = true;
+    return Tokenizer::from_data(std::move(data));
+}
+
+void expect_atomic_special_at(const Tokenizer& tok, const std::vector<index_t>& ids,
+                              std::size_t pos, const std::string& piece) {
+    EXPECT_TRUE(pos < ids.size());
+    EXPECT_TRUE(tok.token_piece(ids[pos]) == piece);
+    EXPECT_TRUE(tok.is_special(ids[pos]));
+}
+
+}  // namespace
+
+NANOLLM_TEST(tokenizer_score_bpe_encodes_chat_specials_atomically) {
+    Tokenizer tok = make_score_bpe_with_chat_specials();
+    EXPECT_TRUE(tok.uses_score_bpe());
+
+    const auto user_only = tok.encode("<|user|>", false, false);
+    EXPECT_TRUE(user_only.size() == 1);
+    expect_atomic_special_at(tok, user_only, 0, "<|user|>");
+
+    const auto im = tok.encode("<|im_start|>", false, false);
+    EXPECT_TRUE(im.size() == 1);
+    expect_atomic_special_at(tok, im, 0, "<|im_start|>");
+
+    // Special mid-string: must be a single id, not character-split.
+    const auto mid = tok.encode("a<|user|>b", false, false);
+    EXPECT_TRUE(mid.size() == 3);
+    EXPECT_TRUE(tok.token_piece(mid[0]) == "a");
+    expect_atomic_special_at(tok, mid, 1, "<|user|>");
+    EXPECT_TRUE(tok.token_piece(mid[2]) == "b");
+
+    // Longest-first: <|im_start|> is one token (not a shorter control prefix).
+    const auto mixed = tok.encode("<|im_start|>ab", false, false);
+    EXPECT_TRUE(mixed.size() >= 2);
+    expect_atomic_special_at(tok, mixed, 0, "<|im_start|>");
+    // Remaining "ab" should merge to one piece when score prefers it.
+    EXPECT_TRUE(tok.token_piece(mixed[1]) == "ab" || mixed.size() == 3);
+}
+
+NANOLLM_TEST(tokenizer_merge_literal_encodes_chat_specials_atomically) {
+    Tokenizer tok = make_merge_literal_with_chat_specials();
+    EXPECT_TRUE(!tok.uses_score_bpe());
+    EXPECT_TRUE(!tok.uses_gpt2_byte_bpe());
+
+    const auto user_only = tok.encode("<|user|>", false, false);
+    EXPECT_TRUE(user_only.size() == 1);
+    expect_atomic_special_at(tok, user_only, 0, "<|user|>");
+
+    const auto im = tok.encode("<|im_start|>", false, false);
+    EXPECT_TRUE(im.size() == 1);
+    expect_atomic_special_at(tok, im, 0, "<|im_start|>");
+
+    const auto mid = tok.encode("a<|user|>b", false, false);
+    EXPECT_TRUE(mid.size() == 3);
+    EXPECT_TRUE(tok.token_piece(mid[0]) == "a");
+    expect_atomic_special_at(tok, mid, 1, "<|user|>");
+    EXPECT_TRUE(tok.token_piece(mid[2]) == "b");
+
+    const auto prefix = tok.encode("<|system|>ab", false, false);
+    expect_atomic_special_at(tok, prefix, 0, "<|system|>");
+    EXPECT_TRUE(tok.token_piece(prefix[1]) == "ab");
+}

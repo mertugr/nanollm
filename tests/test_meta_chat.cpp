@@ -58,6 +58,45 @@ NANOLLM_TEST(chat_format_llama3_and_chatml_are_strict) {
     EXPECT_THROW(format_chat("hf_jinja", messages));
 }
 
+// --- #45: TinyLlama incremental helpers must match format_chat (incl. empty system) ---
+
+NANOLLM_TEST(chat_tinyllama_incremental_matches_format_chat_empty_and_nonempty_system) {
+    // Empty system: format_chat still emits "<|system|>\n</s>\n"; system_prefix must match.
+    {
+        std::vector<ChatMessage> msgs = {{"user", "hi"}};
+        const std::string full = format_chat("tinyllama", msgs);
+        std::string inc = format_chat_system_prefix("tinyllama", "");
+        inc += format_chat_user_turn("tinyllama", "hi");
+        EXPECT_TRUE(inc == full);
+        EXPECT_TRUE(full.rfind("<|system|>\n</s>\n", 0) == 0);
+        EXPECT_TRUE(format_chat_system_prefix("tinyllama", "") == "<|system|>\n</s>\n");
+    }
+    // Non-empty system
+    {
+        std::vector<ChatMessage> msgs = {{"system", "be brief"}, {"user", "hi"}};
+        const std::string full = format_chat("tinyllama", msgs);
+        std::string inc = format_chat_system_prefix("tinyllama", "be brief");
+        inc += format_chat_user_turn("tinyllama", "hi");
+        EXPECT_TRUE(inc == full);
+        EXPECT_TRUE(full.find("<|system|>\nbe brief</s>\n") != std::string::npos);
+    }
+    // Multi-turn with empty system: close + next user after first assistant
+    {
+        std::vector<ChatMessage> msgs = {
+            {"user", "hi"},
+            {"assistant", "yo"},
+            {"user", "again"},
+        };
+        const std::string full = format_chat("tinyllama", msgs);
+        std::string inc = format_chat_system_prefix("tinyllama", "");
+        inc += format_chat_user_turn("tinyllama", "hi");
+        inc += "yo";
+        inc += format_chat_assistant_close("tinyllama");
+        inc += format_chat_user_turn("tinyllama", "again");
+        EXPECT_TRUE(inc == full);
+    }
+}
+
 NANOLLM_TEST(chat_format_multi_turn_history_chatml) {
     std::vector<ChatMessage> history = {
         {"system", "You are helpful."},

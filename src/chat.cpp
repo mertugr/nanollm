@@ -90,6 +90,10 @@ std::string format_chat_system_prefix(const std::string& family, const std::stri
         if (family == "llama3") {
             return "<|begin_of_text|>";
         }
+        // Match format_chat("tinyllama"): always emits an empty system block.
+        if (family == "tinyllama") {
+            return "<|system|>\n</s>\n";
+        }
         return {};
     }
     if (family == "raw") {
