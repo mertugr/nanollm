@@ -174,8 +174,8 @@ NANOLLM_TEST(quant4_reconstruction_and_matmul) {
     const f32 err = quant4_reconstruction_error(w, q);
     f32 max_abs = 0.0f;
     for (index_t i = 0; i < w.numel(); ++i) max_abs = std::max(max_abs, std::fabs(w.data()[i]));
-    // scale = max/8, error <= scale roughly
-    EXPECT_TRUE(err <= max_abs / 8.0f + 1e-5f);
+    // scale = max/7 (q∈[-8,7]); per-element error is at most ~scale (half-step ~scale/2).
+    EXPECT_TRUE(err <= max_abs / 7.0f + 1e-5f);
 
     Tensor a = make_matrix(2, 64, 3);
     Tensor w_hat = dequantize_matrix4(q);

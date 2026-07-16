@@ -311,7 +311,10 @@ void linear_i8(const Tensor& x_vec, const QuantMatrix& weight, Tensor& out_vec) 
 
 namespace {
 
-constexpr f32 kI4AbsMax = 8.0f;  // q ∈ [-8, 7]; scale = max_abs / 8
+// q ∈ [-8, 7] (16 codes). Scale must be max_abs/7 so that ±max_abs map to ±7
+// without clamping. Using /8 maps +max_abs → q=8 which was clamped to 7, a
+// systematic 12.5% under-estimate of every group peak (hurts FFN/SwiGLU badly).
+constexpr f32 kI4AbsMax = 7.0f;
 
 void gemv_f32_i4(const f32* x, const QuantMatrix4& b, f32* y) {
     const index_t K = b.rows;

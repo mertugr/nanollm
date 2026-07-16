@@ -37,7 +37,7 @@ Token embeddings and RMSNorm weights remain **f32** for accuracy. Activations st
   --prompt "Once upon a time" --max-tokens 64 --temperature 0
 ```
 
-**int4** uses symmetric group-wise scales along the input dim (`group_size`, default 32), packed two nibbles/byte (`q ∈ [-8,7]`). Expect coarser error than int8; use int8 when you need near-f32 greedy text on tiny models.
+**int4** uses symmetric group-wise scales along the input dim (`group_size`, default 32), packed two nibbles/byte (`q ∈ [-8,7]`), with per-group scale `max_abs/7` so peaks are representable without clamp bias. Expect coarser error than int8; use int8 when you need near-f32 greedy text on tiny models. Re-quantize after pulling scale-formula fixes.
 
 On `stories15M`, greedy (`--temperature 0`) text matches the f32 baseline for the standard demo prompt.
 Format: `.nanollm` **v3** with `weight_format=Int8PerColumn`. Re-export/quantize after pulling.

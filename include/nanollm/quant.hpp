@@ -27,6 +27,7 @@ struct QuantMatrix {
 
 // Group-wise symmetric int4 matrix (Q4_0-style).
 // W[k,n] ≈ q[k,n] * scale[g,n] where g = k / group_size, q ∈ [-8, 7].
+// scale[g,n] = max_|W| / 7 over the group (not /8: +max must be representable as q=7).
 // Packed storage: for each row k, pairs of output columns as nibbles (low nibble = even n).
 // packed size = rows * ceil_cols_bytes, scale size = num_groups * cols (layout scale[g*cols+n]).
 inline constexpr index_t kDefaultInt4GroupSize = 32;
