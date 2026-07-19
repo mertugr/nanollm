@@ -118,9 +118,14 @@ public:
     // Single-token decode into an external cache (multi-seq servers).
     Tensor forward_token(KVCache& cache, index_t token_id, index_t pos);
 
+    // Same as above but uses caller-owned scratch (thread-safe when each thread has its own).
+    Tensor forward_token(KVCache& cache, index_t token_id, index_t pos, ForwardScratch& scratch);
+
     // Multi-seq decode step: one new token per active sequence.
     // seq_ids[i] selects which sequence; tokens[i] is the new token id; each sequence's
     // cache.seq_len() is the position. Returns logits [B, vocab].
+    // Sequences are independent (no duplicate seq_ids) and may be processed in parallel
+    // across threads when NANOLLM_NUM_THREADS > 1 and B > 1.
     Tensor forward_decode_batch(std::vector<KVCache*>& caches,
                                 const std::vector<index_t>& seq_ids,
                                 const std::vector<index_t>& tokens);

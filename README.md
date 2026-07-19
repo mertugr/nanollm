@@ -30,7 +30,7 @@ Token embeddings and RMSNorm weights remain **f32** for accuracy. Activations st
 ./build/nanollm quantize --model-in model.nanollm --model-out model.int8.nanollm --bits 8
 ./build/nanollm quantize --model-in model.nanollm --model-out model.int4.nanollm --bits 4 --group-size 32
 ./build/nanollm quantize --model-in model.nanollm --model-out model.int8e.nanollm --bits 8 --quantize-embeddings
-# optional: NANOLLM_NUM_THREADS=4 for multi-thread f32 matmul (NEON f32 GEMM on ARM)
+# optional: NANOLLM_NUM_THREADS=4 for multi-thread f32 matmul + multi-seq decode_batch
 
 # run (same CLI as f32)
 ./build/nanollm generate --model model.int4.nanollm --tokenizer model.nllmtok \
@@ -145,6 +145,8 @@ Prompt processing uses **multi-token batch prefill** (`LlamaModel::forward_token
 | External-cache prefill (servers) | `model.forward_tokens(cache, tokens, start_pos)` |
 | Multi-seq session | `MultiSeqSession session(model, n_seqs)` → `prefill` / `decode_batch` |
 
+`decode_batch` processes independent sequences **in parallel across threads** when `NANOLLM_NUM_THREADS>1` and the batch has more than one sequence (each worker uses its own `ForwardScratch`; f32 matmul stays serial inside workers to avoid nested MT). Set `NANOLLM_NUM_THREADS=1` for a pure serial path.
+
 NEON (ARM) accelerates **f32 GEMM**, **RMSNorm**, **softmax** (max + normalize), **RoPE** (half + interleaved), and attention dots/axpy — extending the existing int4/int8 GEMV NEON paths. x86 uses AVX2 for f32 GEMM where available.
 
 ```cpp
@@ -153,6 +155,7 @@ MultiSeqSession session(model, /*n_seqs=*/8);
 session.prefill(0, prompt_ids_a);
 session.prefill(1, prompt_ids_b);
 auto logits = session.decode_batch({0, 1}, {next_a, next_b});  // [2, vocab]
+// NANOLLM_NUM_THREADS=4 → sequences 0 and 1 decode concurrently
 ```
 
 ## Speculative decoding

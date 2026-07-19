@@ -107,4 +107,19 @@ f32 hsum(const f32* x, index_t n);
 f32 max_abs_diff(const Tensor& a, const Tensor& b);
 f32 frobenius_diff(const Tensor& a, const Tensor& b);
 
+// Effective worker count from NANOLLM_NUM_THREADS (1 disables; default min(hw, 8)).
+// Re-read each call so tests/users can change the env without process restart.
+unsigned num_compute_threads();
+
+// RAII: force f32 matmul on this thread to run single-threaded. Use when an outer
+// loop already parallelizes (e.g. multi-seq decode_batch) to avoid nested MT and
+// MatmulThreadPool re-entrancy.
+class MatmulSerialScope {
+public:
+    MatmulSerialScope();
+    ~MatmulSerialScope();
+    MatmulSerialScope(const MatmulSerialScope&) = delete;
+    MatmulSerialScope& operator=(const MatmulSerialScope&) = delete;
+};
+
 }  // namespace nanollm
