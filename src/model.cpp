@@ -5,10 +5,14 @@
 #include "nanollm/quant.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <string>
+#include <thread>
 #include <utility>
+#include <vector>
 
 namespace nanollm {
 namespace {
@@ -1115,52 +1119,57 @@ void LlamaModel::ensure_cache_ready(const KVCache& cache, index_t pos) {
 }
 
 Tensor LlamaModel::forward_token(KVCache& cache, index_t token_id, index_t pos) {
+    return forward_token(cache, token_id, pos, scratch_);
+}
+
+Tensor LlamaModel::forward_token(KVCache& cache, index_t token_id, index_t pos,
+                                 ForwardScratch& scratch) {
     ensure_cache_ready(cache, pos);
     if (token_id < 0 || token_id >= config_.vocab_size) {
         throw IndexError("token id out of range");
     }
 
     if (kind_ == ModelWeightKind::Int8 && qweights_.emb_quantized) {
-        embedding_lookup_i8(qweights_.tok_embeddings_q, token_id, scratch_.x);
+        embedding_lookup_i8(qweights_.tok_embeddings_q, token_id, scratch.x);
     } else {
         const Tensor& emb = (kind_ == ModelWeightKind::Int8) ? qweights_.tok_embeddings
                           : (kind_ == ModelWeightKind::Int4) ? q4weights_.tok_embeddings
                                                              : weights_.tok_embeddings;
         const Tensor embedded = embedding_lookup(emb, {token_id});
-        scratch_.x.copy_from(embedded.view({config_.dim}));
+        scratch.x.copy_from(embedded.view({config_.dim}));
     }
     if (config_.embed_scale != 1.0f && config_.embed_scale > 0.0f) {
-        mul_scalar(scratch_.x, config_.embed_scale, scratch_.x);
+        mul_scalar(scratch.x, config_.embed_scale, scratch.x);
     }
 
     for (index_t layer = 0; layer < config_.n_layers; ++layer) {
         if (kind_ == ModelWeightKind::Int8) {
-            transformer_block_forward(scratch_.x, qweights_.layers[static_cast<std::size_t>(layer)],
-                                      config_, layer, pos, cache, scratch_, scratch_.ffn_out);
+            transformer_block_forward(scratch.x, qweights_.layers[static_cast<std::size_t>(layer)],
+                                      config_, layer, pos, cache, scratch, scratch.ffn_out);
         } else if (kind_ == ModelWeightKind::Int4) {
-            transformer_block_forward(scratch_.x, q4weights_.layers[static_cast<std::size_t>(layer)],
-                                      config_, layer, pos, cache, scratch_, scratch_.ffn_out);
+            transformer_block_forward(scratch.x, q4weights_.layers[static_cast<std::size_t>(layer)],
+                                      config_, layer, pos, cache, scratch, scratch.ffn_out);
         } else {
-            transformer_block_forward(scratch_.x, weights_.layers[static_cast<std::size_t>(layer)],
-                                      config_, layer, pos, cache, scratch_, scratch_.ffn_out);
+            transformer_block_forward(scratch.x, weights_.layers[static_cast<std::size_t>(layer)],
+                                      config_, layer, pos, cache, scratch, scratch.ffn_out);
         }
-        scratch_.x.copy_from(scratch_.ffn_out);
+        scratch.x.copy_from(scratch.ffn_out);
     }
 
     const Tensor& final_norm = (kind_ == ModelWeightKind::Int8) ? qweights_.final_norm
                              : (kind_ == ModelWeightKind::Int4) ? q4weights_.final_norm
                                                                 : weights_.final_norm;
-    rmsnorm(scratch_.x, final_norm, scratch_.x_norm, config_.norm_eps, config_.rms_norm_style);
+    rmsnorm(scratch.x, final_norm, scratch.x_norm, config_.norm_eps, config_.rms_norm_style);
     if (kind_ == ModelWeightKind::Int8) {
-        linear(scratch_.x_norm, qweights_.lm_head, scratch_.logits);
+        linear(scratch.x_norm, qweights_.lm_head, scratch.logits);
     } else if (kind_ == ModelWeightKind::Int4) {
-        linear(scratch_.x_norm, q4weights_.lm_head, scratch_.logits);
+        linear(scratch.x_norm, q4weights_.lm_head, scratch.logits);
     } else {
-        linear(scratch_.x_norm, weights_.lm_head, scratch_.logits);
+        linear(scratch.x_norm, weights_.lm_head, scratch.logits);
     }
-    softcap_inplace(scratch_.logits, config_.final_logit_softcap);
+    softcap_inplace(scratch.logits, config_.final_logit_softcap);
     cache.commit(pos);
-    return scratch_.logits.clone();
+    return scratch.logits.clone();
 }
 
 Tensor LlamaModel::forward_tokens(const std::vector<index_t>& tokens, index_t start_pos) {
@@ -1278,17 +1287,75 @@ Tensor LlamaModel::forward_decode_batch(std::vector<KVCache*>& caches,
         }
     }
 
-    // Independent decode steps (correct multi-seq). Batch GEMMs across sequences would
-    // require packing different KV lengths; server path still benefits from fused prefill.
+    // Independent decode steps (correct multi-seq). Each sequence has its own KV cache;
+    // when B > 1 and NANOLLM_NUM_THREADS > 1, process sequences in parallel with
+    // per-worker ForwardScratch. Matmul stays serial inside workers (MatmulSerialScope)
+    // so sequence-level parallelism is the outer concurrency, not nested matmul MT.
     batch_scratch_.ensure_logits(config_, B);
     Tensor all_logits = batch_scratch_.logits.slice(0, 0, B);
-    for (index_t i = 0; i < B; ++i) {
-        const index_t sid = seq_ids[static_cast<std::size_t>(i)];
-        KVCache& c = *caches[static_cast<std::size_t>(sid)];
-        Tensor logits =
-            forward_token(c, tokens[static_cast<std::size_t>(i)], positions[static_cast<std::size_t>(i)]);
-        Tensor row = all_logits.slice(0, i, i + 1).view({config_.vocab_size});
-        row.copy_from(logits);
+
+    const unsigned nthreads = num_compute_threads();
+    const unsigned nworkers =
+        (B <= 1 || nthreads <= 1)
+            ? 1u
+            : std::min(nthreads, static_cast<unsigned>(B));
+
+    if (nworkers == 1) {
+        for (index_t i = 0; i < B; ++i) {
+            const index_t sid = seq_ids[static_cast<std::size_t>(i)];
+            KVCache& c = *caches[static_cast<std::size_t>(sid)];
+            Tensor logits = forward_token(c, tokens[static_cast<std::size_t>(i)],
+                                          positions[static_cast<std::size_t>(i)]);
+            Tensor row = all_logits.slice(0, i, i + 1).view({config_.vocab_size});
+            row.copy_from(logits);
+        }
+        return all_logits.clone();
+    }
+
+    std::vector<ForwardScratch> scratches;
+    scratches.reserve(nworkers);
+    for (unsigned t = 0; t < nworkers; ++t) {
+        scratches.push_back(ForwardScratch::make(config_));
+    }
+
+    std::atomic<index_t> next{0};
+    std::vector<std::exception_ptr> errors(nworkers, nullptr);
+
+    auto worker_fn = [&](unsigned tid) {
+        try {
+            MatmulSerialScope serial_matmul;
+            ForwardScratch& scratch = scratches[tid];
+            for (;;) {
+                const index_t i = next.fetch_add(1, std::memory_order_relaxed);
+                if (i >= B) {
+                    break;
+                }
+                const index_t sid = seq_ids[static_cast<std::size_t>(i)];
+                KVCache& c = *caches[static_cast<std::size_t>(sid)];
+                Tensor logits = forward_token(c, tokens[static_cast<std::size_t>(i)],
+                                              positions[static_cast<std::size_t>(i)], scratch);
+                // Disjoint rows of all_logits — safe concurrent writes.
+                Tensor row = all_logits.slice(0, i, i + 1).view({config_.vocab_size});
+                row.copy_from(logits);
+            }
+        } catch (...) {
+            errors[tid] = std::current_exception();
+        }
+    };
+
+    std::vector<std::thread> threads;
+    threads.reserve(nworkers - 1);
+    for (unsigned t = 1; t < nworkers; ++t) {
+        threads.emplace_back(worker_fn, t);
+    }
+    worker_fn(0);
+    for (auto& th : threads) {
+        th.join();
+    }
+    for (const auto& err : errors) {
+        if (err) {
+            std::rethrow_exception(err);
+        }
     }
     return all_logits.clone();
 }

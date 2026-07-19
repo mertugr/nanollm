@@ -3,6 +3,7 @@
 #include "test_harness.hpp"
 
 #include <cmath>
+#include <cstdlib>
 #include <vector>
 
 using namespace nanollm;
@@ -363,6 +364,99 @@ NANOLLM_TEST(model_decode_batch_duplicate_seq_id_throws) {
     EXPECT_THROW(session.decode_batch({0, 0}, {5, 6}));
     // Rejected up front: no token was committed for seq 0.
     EXPECT_TRUE(session.cache(0).seq_len() == 3);
+}
+
+NANOLLM_TEST(model_decode_batch_parallel_matches_serial) {
+    // Parallel multi-seq decode must match the single-thread path bit-for-bit on
+    // synthetic f32 weights (same math, per-seq scratch, independent KV).
+    ModelConfig cfg = tiny_config(2);
+    cfg.context_len = 32;
+    cfg.dim = 16;
+    cfg.n_heads = 4;
+    cfg.n_kv_heads = 2;
+    cfg.ffn_dim = 32;
+    cfg.vocab_size = 24;
+
+    auto model = LlamaModel::with_synthetic_weights(cfg, 12345);
+    MultiSeqSession serial(model, /*n_seqs=*/4);
+    MultiSeqSession parallel(model, /*n_seqs=*/4);
+
+    const std::vector<std::vector<index_t>> prompts = {
+        {1, 2, 3},
+        {4, 5},
+        {6, 7, 8, 9},
+        {10, 11, 12},
+    };
+    for (index_t s = 0; s < 4; ++s) {
+        serial.prefill(s, prompts[static_cast<std::size_t>(s)]);
+        parallel.prefill(s, prompts[static_cast<std::size_t>(s)]);
+        EXPECT_TRUE(serial.cache(s).seq_len() == parallel.cache(s).seq_len());
+    }
+
+    const std::vector<index_t> seq_ids = {0, 1, 2, 3};
+    const std::vector<index_t> tokens = {13, 14, 15, 16};
+
+    setenv("NANOLLM_NUM_THREADS", "1", 1);
+    Tensor y_serial = serial.decode_batch(seq_ids, tokens);
+    EXPECT_TRUE(y_serial.shape() == Shape({4, cfg.vocab_size}));
+
+    setenv("NANOLLM_NUM_THREADS", "4", 1);
+    Tensor y_parallel = parallel.decode_batch(seq_ids, tokens);
+    EXPECT_TRUE(y_parallel.shape() == Shape({4, cfg.vocab_size}));
+    EXPECT_NEAR(max_abs_diff(y_serial, y_parallel), 0.0f, 1e-5f);
+
+    for (index_t s = 0; s < 4; ++s) {
+        EXPECT_TRUE(serial.cache(s).seq_len() == parallel.cache(s).seq_len());
+        EXPECT_TRUE(serial.cache(s).seq_len() ==
+                    static_cast<index_t>(prompts[static_cast<std::size_t>(s)].size()) + 1);
+    }
+
+    // Second step (mixed active set) must also match.
+    setenv("NANOLLM_NUM_THREADS", "1", 1);
+    Tensor y2s = serial.decode_batch({0, 2, 3}, {17, 18, 19});
+    setenv("NANOLLM_NUM_THREADS", "4", 1);
+    Tensor y2p = parallel.decode_batch({0, 2, 3}, {17, 18, 19});
+    EXPECT_NEAR(max_abs_diff(y2s, y2p), 0.0f, 1e-5f);
+
+    setenv("NANOLLM_NUM_THREADS", "1", 1);
+}
+
+NANOLLM_TEST(model_decode_batch_parallel_int8_matches_serial) {
+    ModelConfig cfg = tiny_config(1);
+    cfg.context_len = 16;
+    cfg.dim = 16;
+    cfg.n_heads = 4;
+    cfg.n_kv_heads = 2;
+    cfg.ffn_dim = 32;
+    cfg.vocab_size = 20;
+
+    auto model = LlamaModel::with_synthetic_int8_weights(cfg, 99);
+    MultiSeqSession serial(model, /*n_seqs=*/3);
+    MultiSeqSession parallel(model, /*n_seqs=*/3);
+    serial.prefill(0, {1, 2});
+    serial.prefill(1, {3, 4, 5});
+    serial.prefill(2, {6});
+    parallel.prefill(0, {1, 2});
+    parallel.prefill(1, {3, 4, 5});
+    parallel.prefill(2, {6});
+
+    setenv("NANOLLM_NUM_THREADS", "1", 1);
+    Tensor ys = serial.decode_batch({0, 1, 2}, {7, 8, 9});
+    setenv("NANOLLM_NUM_THREADS", "4", 1);
+    Tensor yp = parallel.decode_batch({0, 1, 2}, {7, 8, 9});
+    EXPECT_NEAR(max_abs_diff(ys, yp), 0.0f, 1e-5f);
+    setenv("NANOLLM_NUM_THREADS", "1", 1);
+}
+
+NANOLLM_TEST(model_forward_token_external_scratch_matches) {
+    ModelConfig cfg = tiny_config(1);
+    cfg.context_len = 8;
+    auto a = LlamaModel::with_synthetic_weights(cfg, 7);
+    auto b = LlamaModel::with_synthetic_weights(cfg, 7);
+    Tensor ya = a.forward_token(3, 0);
+    auto scratch = ForwardScratch::make(cfg);
+    Tensor yb = b.forward_token(b.cache(), 3, 0, scratch);
+    EXPECT_NEAR(max_abs_diff(ya, yb), 0.0f, 1e-6f);
 }
 
 NANOLLM_TEST(model_multi_seq_session_independent_caches) {

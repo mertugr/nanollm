@@ -143,7 +143,10 @@ void matmul_blocked_panel(const f32* a, const f32* b, f32* c, index_t M, index_t
     }
 }
 
-unsigned matmul_thread_count() {
+// Nesting depth: when > 0 on this thread, matmul stays single-threaded.
+thread_local int g_matmul_serial_depth = 0;
+
+unsigned env_compute_threads() {
     // NANOLLM_NUM_THREADS=1 disables parallelism; default = hardware concurrency (capped).
     // Re-read env each call so tests/users can change it without process restart.
     const char* env = std::getenv("NANOLLM_NUM_THREADS");
@@ -155,6 +158,13 @@ unsigned matmul_thread_count() {
     const int v = std::atoi(env);
     if (v <= 1) return 1;
     return static_cast<unsigned>(std::min<int>(v, static_cast<int>(hw)));
+}
+
+unsigned matmul_thread_count() {
+    if (g_matmul_serial_depth > 0) {
+        return 1;
+    }
+    return env_compute_threads();
 }
 
 // Process-wide job-queue pool: avoids spawn/join on every large matmul.
@@ -233,6 +243,22 @@ private:
     int pending_ = 0;
     bool stop_ = false;
 };
+
+}  // namespace
+
+unsigned num_compute_threads() {
+    return env_compute_threads();
+}
+
+MatmulSerialScope::MatmulSerialScope() {
+    ++g_matmul_serial_depth;
+}
+
+MatmulSerialScope::~MatmulSerialScope() {
+    --g_matmul_serial_depth;
+}
+
+namespace {
 
 void matmul_blocked_contiguous(const f32* a, const f32* b, f32* c, index_t M, index_t N, index_t K) {
     std::memset(c, 0, static_cast<std::size_t>(M * N) * sizeof(f32));
